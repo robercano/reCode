@@ -157,10 +157,12 @@ which have no interactive tty to prompt at all.
   **no model/driver process is ever touched**, so a quiet repo costs nothing beyond the tick's own `gh`
   calls. On an actionable verdict (`action=advance issue=N` / `action=feedback pr=N`) it spawns exactly
   **one** contained driver, as a **transient `systemd --user` unit, decoupled from the daemon's own
-  lifetime** (issue #119): `systemd-run --user --wait --collect --unit="pr-loop-driver-issue<N>"
+  lifetime** (issue #119): `systemd-run --user --wait --collect --unit="pr-loop-driver-<slug>--issue<N>"
   -p RuntimeMaxSec=<LOOP_DRIVER_TIMEOUT, default 90m> -- bash -c 'claude --model <model> -p "<prompt>"
-  --output-format json > <out-file> 2> <err-file>'` (unit is `pr-loop-driver-pr<N>` for a `feedback`
-  verdict). `--wait` makes the daemon's own invocation a **disposable waiter**: it blocks and relays the
+  --output-format json > <out-file> 2> <err-file>'` (unit is `pr-loop-driver-<slug>--pr<N>` for a `feedback`
+  verdict; `<slug>` is this repo's own repo-dir-derived slug (issue #227), so two loops sharing one
+  `systemd --user` manager never collide on unit names). `--wait` makes the daemon's own invocation a
+  **disposable waiter**: it blocks and relays the
   unit's exit code exactly like a backgrounded `wait` would, but the driver's REAL parent is the user
   manager, which lives in its own scope outside the daemon's cgroup — so `systemctl --user restart
   pr-loop-<repo>`, a daemon crash (`Restart=always` bounce), or the daemon dying for any other reason kills
@@ -230,9 +232,11 @@ on that line because the daemon that actually spawned it is gone.
 **Intervention is kill-and-let-it-re-advance, never steer.** A driver is a headless `claude -p` process with
 no attach point — there is no "type into it and redirect it" option. To stop one: **`bash
 .claude/scripts/loop-halt.sh issue<N>`** (or `pr<N>` for a feedback driver) — `systemctl --user stop
-pr-loop-driver-issue<N>` under the hood (issue #119). This is now the right tool on the systemd path: the
+pr-loop-driver-<slug>--issue<N>` under the hood (issue #119; `<slug>` is this repo's own slug — see
+`loop-halt.sh`'s `repo_slug()`). This is now the right tool on the systemd path: the
 ledger's `pid=` is the daemon's own disposable `systemd-run --wait` waiter, not the driver, so killing that
-pid does nothing to the actual driver. `loop-halt.sh --drivers` stops every active driver at once;
+pid does nothing to the actual driver. `loop-halt.sh --drivers` stops every ACTIVE driver carrying THIS
+repo's own slug (never a different repo's, even on the same systemd --user manager — issue #227);
 `loop-halt.sh --all` also stops the daemon unit. On the legacy fallback path (no `systemd-run` on `PATH`),
 `pid=` is still a real process **group** id and `kill -TERM -- -<pgid>` (the same target `timeout
 --kill-after` would eventually use anyway) still works, same as before #119. Do **not** try to nudge a
@@ -296,20 +300,22 @@ Inspect what's armed:
 ```bash
 systemctl --user status pr-loop-<repo>.service
 journalctl --user -u pr-loop-<repo>.service -f
-systemctl --user list-units 'pr-loop-driver-*'   # active driver units (issue #119)
+systemctl --user list-units 'pr-loop-driver-*'   # active driver units, ALL repos on this user (issue #119; unit names are now <slug>-scoped — issue #227 — but this raw glob isn't filtered by slug)
 tail -f .claude/state/loop-runs.log
 tmux attach -t rc-<repo>
 ```
 
 Stop things by hand (issue #119 — see `.claude/scripts/loop-halt.sh`):
 ```bash
-bash .claude/scripts/loop-halt.sh issue106     # stop one driver: systemctl --user stop pr-loop-driver-issue106
-bash .claude/scripts/loop-halt.sh pr42         # stop one driver: systemctl --user stop pr-loop-driver-pr42
-bash .claude/scripts/loop-halt.sh --drivers    # stop ALL driver units: systemctl --user stop 'pr-loop-driver-*'
-bash .claude/scripts/loop-halt.sh --all        # stop the daemon unit AND all driver units
+bash .claude/scripts/loop-halt.sh issue106     # stop one driver: systemctl --user stop pr-loop-driver-<slug>--issue106
+bash .claude/scripts/loop-halt.sh pr42         # stop one driver: systemctl --user stop pr-loop-driver-<slug>--pr42
+bash .claude/scripts/loop-halt.sh --drivers    # stop ALL of THIS repo's driver units (its own <slug>, never another repo's)
+bash .claude/scripts/loop-halt.sh --all        # stop the daemon unit AND all of this repo's driver units
 ```
 Degrades cleanly (logs and exits 0) when `systemctl --user` is unavailable — the legacy fallback path's
-drivers are plain daemon children, already covered by stopping the daemon itself.
+drivers are plain daemon children, already covered by stopping the daemon itself. `<slug>` is this repo's
+own repo-dir-derived slug (issue #227) — `--drivers`/`--all` and the shorthand `issueN`/`prN` forms are
+always scoped to it, so they never touch another repo's drivers even on the same `systemd --user` manager.
 
 **Failure contract.**
 
