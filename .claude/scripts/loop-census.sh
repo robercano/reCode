@@ -529,16 +529,75 @@ last_event_age_minutes() {
   ' 2>/dev/null
 }
 
-# --- driver-unit guard (issue #119): never advance an issue whose transient
-# driver unit (pr-loop-driver-issue<N>, spawned by loop-daemon.sh's run_driver)
-# is currently active — e.g. the driver hasn't reached `git checkout -b` yet,
-# so it has no branch for the in_flight check below to catch. No-op (always
-# "not active") when systemd/`systemctl --user` is unavailable.
+# --- repo slug (issue #227 pt 2, correctness review) ------------------------
+# Exact copy of loop-daemon.sh's own $repo_slug derivation (that script's own
+# "repo slug" comment block, near its top, has the full cross-repo-collision
+# rationale: two repos can share one systemd --user manager). arm-loop.sh
+# (the DAEMON unit) and loop-halt.sh carry identical copies of this same
+# derivation for the same reason — this script runs standalone and does not
+# share a sourced function with any of them, so keep all four in hand-sync if
+# the derivation ever changes. Needed here because driver_unit_active (below)
+# must recognize the SLUGGED driver unit names loop-daemon.sh now spawns
+# (`pr-loop-driver-<slug>--issue<N>` / `--resume-issue<N>`), not just the
+# legacy unslugged ones.
+repo_slug="$(basename "$root" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9-' '-' | sed -E 's/-+/-/g; s/^-|-$//g')"
+
+# --- how many repos are "registered" (armed) for this Unix user ------------
+# Exact copy of loop-daemon.sh's own count_registered_repos (see its comment
+# there for the full rationale) -- the `grep -v '^pr-loop-driver-'` filter is
+# LOAD-BEARING there and here alike: a transient driver unit shows up as a
+# TRANSIENT entry in `list-unit-files` while active/pending GC and must not
+# inflate the registered-repo count. Needed here for the SAME migration rule
+# loop-daemon.sh's reattach_orphaned_drivers applies to legacy unit names: an
+# unslugged unit carries no repo identity, so it's only safe to attribute it
+# to THIS repo when there is no other repo it could possibly belong to.
+count_registered_repos() {
+  command -v systemctl >/dev/null 2>&1 || { printf '0'; return 0; }
+  systemctl --user list-unit-files --no-legend --plain 'pr-loop-*.service' 2>/dev/null \
+    | awk '{print $1}' | grep -vc '^pr-loop-driver-'
+}
+
+# --- driver-unit guard (issue #119; issue #227 pt 2, correctness review):
+# never advance an issue whose transient driver unit (spawned by
+# loop-daemon.sh's run_driver) is currently active — e.g. the driver hasn't
+# reached `git checkout -b` yet, so it has no branch for the in_flight check
+# below to catch. No-op (always "not active") when systemd/`systemctl --user`
+# is unavailable.
+#
+# loop-daemon.sh now spawns driver units SCOPED to this repo's own
+# $repo_slug (derived above) — `pr-loop-driver-<slug>--issue<N>` for an
+# advance driver, `pr-loop-driver-<slug>--resume-issue<N>` for a resumed one
+# (see loop-daemon.sh's driver_unit_name) — precisely so two repos sharing
+# one systemd --user manager never see each other's drivers. Checking only
+# the OLD, unslugged `pr-loop-driver-issue<N>` shape (as this guard did before
+# issue #227's slugging) would NEVER match those new names, silently
+# disabling this guard for every advance/resume driver post-#227. Check, in
+# order:
+#   1. this repo's own slugged advance-shape unit (`--issue<N>`)
+#   2. this repo's own slugged resume-shape unit (`--resume-issue<N>`) — a
+#      resumed driver guards the issue exactly like the advance shape does
+#   3. the legacy, unslugged `pr-loop-driver-issue<N>` /
+#      `pr-loop-driver-resume-issue<N>` shapes (both predate #227 — see
+#      loop-daemon.sh's verdict_from_legacy_unit_name) — ONLY when
+#      count_registered_repos (above) reports exactly ONE repo registered on
+#      this user, the same migration rule loop-daemon.sh's
+#      reattach_orphaned_drivers applies: an unslugged unit carries no repo
+#      identity, so it's only safe to assume it's THIS repo's when no other
+#      repo could possibly own it.
 driver_unit_active() {
   command -v systemctl >/dev/null 2>&1 || return 1
   local st
-  st="$(systemctl --user is-active "pr-loop-driver-issue$1" 2>/dev/null || true)"
-  case "$st" in active|activating) return 0 ;; *) return 1 ;; esac
+  st="$(systemctl --user is-active "pr-loop-driver-$repo_slug--issue$1" 2>/dev/null || true)"
+  case "$st" in active|activating) return 0 ;; esac
+  st="$(systemctl --user is-active "pr-loop-driver-$repo_slug--resume-issue$1" 2>/dev/null || true)"
+  case "$st" in active|activating) return 0 ;; esac
+  if [ "$(count_registered_repos)" -eq 1 ]; then
+    st="$(systemctl --user is-active "pr-loop-driver-issue$1" 2>/dev/null || true)"
+    case "$st" in active|activating) return 0 ;; esac
+    st="$(systemctl --user is-active "pr-loop-driver-resume-issue$1" 2>/dev/null || true)"
+    case "$st" in active|activating) return 0 ;; esac
+  fi
+  return 1
 }
 
 # --- blocking-graph helpers (issue #97) -------------------------------------
