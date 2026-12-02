@@ -54,8 +54,13 @@
 # reboot/sleep, or `wsl --shutdown`. Evidence 2026-07-14/15: five of six
 # drivers died ledger-less this way. The fix: when `systemd-run` is on PATH,
 # `run_driver` spawns each driver as its OWN transient `--user` unit
-# (`pr-loop-driver-issue<N>`/`pr-loop-driver-pr<N>`/`pr-loop-driver-cifix-pr<N>`/
-# `pr-loop-driver-rebase-pr<N>`/`pr-loop-driver-resume-issue<N>`, derived from the verdict)
+# (`pr-loop-driver-<slug>-issue<N>`/`pr-loop-driver-<slug>-pr<N>`/
+# `pr-loop-driver-<slug>-cifix-pr<N>`/`pr-loop-driver-<slug>-rebase-pr<N>`/
+# `pr-loop-driver-<slug>-resume-issue<N>`, derived from the verdict; <slug> is
+# this repo's own slug, see driver_unit_name below — issue #227: TWO loops for
+# TWO different repos can share one Unix user, each with its OWN daemon unit
+# but the SAME systemd --user manager, so the slug is what keeps one daemon
+# from reattaching to/ledgering/halting the OTHER repo's drivers)
 # via `systemd-run --user --wait --collect --unit=... -p RuntimeMaxSec=<LOOP_DRIVER_TIMEOUT>`.
 # The driver's real parent becomes the user manager — it lives in ITS OWN
 # scope, independent of the daemon's cgroup — so a daemon restart/crash kills
@@ -133,6 +138,25 @@ set -uo pipefail
 
 state_dir="$root/.claude/state"
 ledger="$state_dir/loop-runs.log"
+
+# --- repo slug (issue #227) --------------------------------------------------
+# Two loops (e.g. reCode and reDeploy) can run under ONE Unix user, each with
+# its own daemon unit (pr-loop-<slug>.service, installed by arm-loop.sh) but
+# ALL sharing the SAME systemd --user manager. Before this fix, driver unit
+# names carried only the verdict shape + number ("pr-loop-driver-issue42")
+# with NO repo identity, and list_active_driver_units globbed
+# "pr-loop-driver-*" across the whole user manager -- so daemon B could
+# reattach to / wait-for / ledger daemon A's driver, and loop-halt.sh
+# --drivers/--all could stop the OTHER repo's drivers outright. The fix:
+# thread the same repo slug arm-loop.sh already derives for the DAEMON unit
+# name (repo dir name, lowercased, sanitized to [a-z0-9-]) into every DRIVER
+# unit name too, and scope reattach/ledger matching to units carrying THIS
+# repo's slug. Exact copy of arm-loop.sh's own derivation (that script runs
+# standalone, outside the sandbox, and does not source resolve-roots.sh, so
+# it cannot be shared via a sourced function here) -- keep both in sync by
+# hand if either ever changes. loop-halt.sh carries its own identical copy
+# (as a `repo_slug()` function) for the same reason.
+repo_slug="$(basename "$root" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9-' '-' | sed -E 's/-+/-/g; s/^-|-$//g')"
 
 log() { printf '%s loop-daemon: %s\n' "$(date -u +%FT%TZ)" "$*" >&2; }
 
@@ -387,20 +411,21 @@ verify_and_classify_post_exit() {
 
 # --- transient systemd unit naming (issue #119 pt 1; issue #96 pt ci-fix;
 # issue #96 part 2 pt comment-fix; issue #96 part 3 pt rebase; issue #98/#154
-# pt resume) -------------------------------------------------------------
-# $1=verdict -> "pr-loop-driver-issue<N>" for "advance issue=N",
-# "pr-loop-driver-pr<N>" for "feedback pr=N", "pr-loop-driver-cifix-pr<N>"
-# for "ci-fix pr=N", "pr-loop-driver-commentfix-pr<N>" for
-# "comment-fix pr=N", "pr-loop-driver-rebase-pr<N>" for "rebase pr=N", or
-# "pr-loop-driver-resume-issue<N>" for "resume issue=N". Used both to SPAWN
-# the unit (run_driver) and, in reverse (verdict_from_unit_name below), to
-# recover the verdict from a unit already running when this daemon process
-# starts up (reattach_orphaned_drivers) — the two must stay exact inverses of
-# each other. ci-fix, comment-fix, rebase, and resume EACH get their OWN
-# distinct unit name (none reuses "pr-loop-driver-pr<N>", and resume does NOT
-# reuse the advance shape "pr-loop-driver-issue<N>" either — a resume driver
-# continues an EXISTING branch with partial work, not a fresh advance, so
-# reusing that name would risk colliding with a genuine advance driver on
+# pt resume; issue #227 pt repo slug) -----------------------------------------
+# $1=verdict -> "pr-loop-driver-<slug>-issue<N>" for "advance issue=N",
+# "pr-loop-driver-<slug>-pr<N>" for "feedback pr=N", "pr-loop-driver-<slug>-cifix-pr<N>"
+# for "ci-fix pr=N", "pr-loop-driver-<slug>-commentfix-pr<N>" for
+# "comment-fix pr=N", "pr-loop-driver-<slug>-rebase-pr<N>" for "rebase pr=N", or
+# "pr-loop-driver-<slug>-resume-issue<N>" for "resume issue=N", where <slug> is
+# this daemon's own $repo_slug (derived above). Used both to SPAWN the unit
+# (run_driver) and, in reverse (verdict_from_unit_name below), to recover the
+# verdict from a unit already running when this daemon process starts up
+# (reattach_orphaned_drivers) — the two must stay exact inverses of each
+# other. ci-fix, comment-fix, rebase, and resume EACH get their OWN distinct
+# unit name (none reuses "pr-loop-driver-<slug>-pr<N>", and resume does NOT
+# reuse the advance shape "pr-loop-driver-<slug>-issue<N>" either — a resume
+# driver continues an EXISTING branch with partial work, not a fresh advance,
+# so reusing that name would risk colliding with a genuine advance driver on
 # reattach) so a feedback driver, a comment-fix driver, a ci-fix driver, a
 # rebase driver, and a resume driver on the SAME PR/issue can never collide in
 # naming or reattach — the verdict precedence (feedback > comment-fix > ci-fix
@@ -409,57 +434,158 @@ verify_and_classify_post_exit() {
 # while a LATER tick, after that reaction was addressed, dispatches a
 # DIFFERENT kind of driver for the identical PR/issue number; distinct unit
 # names keep those spawns/reattaches from ever being confused with each other.
-# "pr-loop-driver-rebase-pr<N>" cannot collide with the plain
-# "pr-loop-driver-pr<N>" shape either: the literal string immediately
-# following the common "pr-loop-driver-" prefix is "rebase-pr" vs bare "pr",
-# so neither is ever a prefix of the other, and the same holds against the
-# "cifix-pr"/"commentfix-pr" shapes. "pr-loop-driver-resume-issue<N>" cannot
-# collide with "pr-loop-driver-issue<N>" either: the literal string
-# immediately following "pr-loop-driver-" is "resume-issue" vs bare "issue",
-# so neither is ever a prefix of the other.
+# "pr-loop-driver-<slug>-rebase-pr<N>" cannot collide with the plain
+# "pr-loop-driver-<slug>-pr<N>" shape either: the literal string immediately
+# following the common "pr-loop-driver-<slug>-" prefix is "rebase-pr" vs bare
+# "pr", so neither is ever a prefix of the other, and the same holds against
+# the "cifix-pr"/"commentfix-pr" shapes. "pr-loop-driver-<slug>-resume-issue<N>"
+# cannot collide with "pr-loop-driver-<slug>-issue<N>" either: the literal
+# string immediately following "pr-loop-driver-<slug>-" is "resume-issue" vs
+# bare "issue", so neither is ever a prefix of the other. The <slug> ITSELF
+# can never introduce a NEW collision among these six shapes either: every
+# comparison above only concerns the literal text AFTER the fixed
+# "pr-loop-driver-<slug>-" prefix, which is identical and constant across all
+# six for a given daemon — inserting the slug shifts where that prefix ends,
+# but never changes what follows it for one shape vs another. A DIFFERENT
+# repo's daemon (a different <slug>) produces unit names with a different
+# prefix entirely, so its drivers can never collide with — or be mistaken
+# for — this daemon's own (see verdict_from_unit_name's own prefix check
+# below, and reattach_orphaned_drivers' cross-repo handling).
 driver_unit_name() {
   case "$1" in
-    "advance issue="*)     printf 'pr-loop-driver-issue%s' "${1#advance issue=}" ;;
-    "resume issue="*)      printf 'pr-loop-driver-resume-issue%s' "${1#resume issue=}" ;;
-    "comment-fix pr="*)    printf 'pr-loop-driver-commentfix-pr%s' "${1#comment-fix pr=}" ;;
-    "ci-fix pr="*)         printf 'pr-loop-driver-cifix-pr%s' "${1#ci-fix pr=}" ;;
-    "rebase pr="*)         printf 'pr-loop-driver-rebase-pr%s' "${1#rebase pr=}" ;;
-    "feedback pr="*)       printf 'pr-loop-driver-pr%s' "${1#feedback pr=}" ;;
-    *)                     printf 'pr-loop-driver-unknown' ;;
+    "advance issue="*)     printf 'pr-loop-driver-%s-issue%s' "$repo_slug" "${1#advance issue=}" ;;
+    "resume issue="*)      printf 'pr-loop-driver-%s-resume-issue%s' "$repo_slug" "${1#resume issue=}" ;;
+    "comment-fix pr="*)    printf 'pr-loop-driver-%s-commentfix-pr%s' "$repo_slug" "${1#comment-fix pr=}" ;;
+    "ci-fix pr="*)         printf 'pr-loop-driver-%s-cifix-pr%s' "$repo_slug" "${1#ci-fix pr=}" ;;
+    "rebase pr="*)         printf 'pr-loop-driver-%s-rebase-pr%s' "$repo_slug" "${1#rebase pr=}" ;;
+    "feedback pr="*)       printf 'pr-loop-driver-%s-pr%s' "$repo_slug" "${1#feedback pr=}" ;;
+    *)                     printf 'pr-loop-driver-%s-unknown' "$repo_slug" ;;
   esac
 }
 
-# --- reverse of driver_unit_name: unit name -> verdict (issue #119 pt 3) ----
-# Prints nothing (not an error) for a unit name that doesn't match the
-# expected naming convention — reattach_orphaned_drivers skips those rather
-# than guessing. The `pr-loop-driver-cifix-pr*`/`pr-loop-driver-commentfix-pr*`
-# arms MUST be checked before `pr-loop-driver-pr*` would even matter for
-# disambiguation (it doesn't here — neither "cifix-pr..." nor
+# --- reverse of driver_unit_name: unit name -> verdict (issue #119 pt 3;
+# issue #227 pt repo slug) ----------------------------------------------------
+# Prints nothing (not an error) for a unit name that doesn't carry THIS
+# daemon's own "pr-loop-driver-$repo_slug-" prefix, or that carries it but
+# doesn't match the expected shape after it — reattach_orphaned_drivers skips
+# those rather than guessing (a unit NOT carrying our prefix belongs to a
+# different repo's daemon, or is a legacy pre-slug unit; both are handled
+# separately by reattach_orphaned_drivers via verdict_from_legacy_unit_name).
+# Slugs MAY contain hyphens themselves (arm-loop.sh's sanitization collapses
+# runs of non-[a-z0-9-] into "-" but does not forbid "-" itself), so this
+# strips the KNOWN, exact "pr-loop-driver-$repo_slug-" prefix as one literal
+# string rather than splitting on hyphens positionally — a slug like
+# "my-repo" must not be confused with a plain "my" slug plus a leftover
+# "repo-" fragment. The `cifix-pr*`/`commentfix-pr*` arms (checked against the
+# REMAINDER after the prefix) MUST be checked before `pr*` would even matter
+# for disambiguation (it doesn't here — neither "cifix-pr..." nor
 # "commentfix-pr..." ever matches the plain "pr..." prefix pattern either
 # way — but the ordering keeps all three non-advance arms visually adjacent to
 # their distinct name shapes in driver_unit_name above, so the pairing stays
-# obvious on read). Same reasoning for `pr-loop-driver-resume-issue*`: it can
-# never be shadowed by `pr-loop-driver-issue*` (the literal "resume-issue" vs
-# bare "issue" following the common prefix means neither is ever a prefix of
-# the other), but it's placed right after the advance arm anyway to keep it
-# visually adjacent to its distinct name shape in driver_unit_name above.
+# obvious on read). Same reasoning for `resume-issue*`: it can never be
+# shadowed by `issue*` (the literal "resume-issue" vs bare "issue" means
+# neither is ever a prefix of the other), but it's placed right after the
+# advance arm anyway to keep it visually adjacent to its distinct name shape
+# in driver_unit_name above.
 verdict_from_unit_name() {
   local unit="${1%.service}"
+  local prefix="pr-loop-driver-$repo_slug-"
   case "$unit" in
-    pr-loop-driver-issue*)      printf 'advance issue=%s' "${unit#pr-loop-driver-issue}" ;;
-    pr-loop-driver-resume-issue*)  printf 'resume issue=%s' "${unit#pr-loop-driver-resume-issue}" ;;
-    pr-loop-driver-cifix-pr*)   printf 'ci-fix pr=%s' "${unit#pr-loop-driver-cifix-pr}" ;;
-    pr-loop-driver-commentfix-pr*) printf 'comment-fix pr=%s' "${unit#pr-loop-driver-commentfix-pr}" ;;
-    pr-loop-driver-rebase-pr*)  printf 'rebase pr=%s' "${unit#pr-loop-driver-rebase-pr}" ;;
-    pr-loop-driver-pr*)         printf 'feedback pr=%s' "${unit#pr-loop-driver-pr}" ;;
-    *)                          : ;;
+    "$prefix"*) : ;;
+    *) return 0 ;;
+  esac
+  local rest="${unit#"$prefix"}"
+  case "$rest" in
+    issue*)         printf 'advance issue=%s' "${rest#issue}" ;;
+    resume-issue*)  printf 'resume issue=%s' "${rest#resume-issue}" ;;
+    cifix-pr*)      printf 'ci-fix pr=%s' "${rest#cifix-pr}" ;;
+    commentfix-pr*) printf 'comment-fix pr=%s' "${rest#commentfix-pr}" ;;
+    rebase-pr*)     printf 'rebase pr=%s' "${rest#rebase-pr}" ;;
+    pr*)            printf 'feedback pr=%s' "${rest#pr}" ;;
+    *)              : ;;
   esac
 }
 
+# --- legacy (pre issue #227, unslugged) unit name -> verdict ----------------
+# Old shape, with NO repo slug at all: "pr-loop-driver-issue<N>",
+# "pr-loop-driver-pr<N>", "pr-loop-driver-cifix-pr<N>",
+# "pr-loop-driver-commentfix-pr<N>", "pr-loop-driver-rebase-pr<N>",
+# "pr-loop-driver-resume-issue<N>" — exactly the shapes driver_unit_name
+# produced before this fix. reattach_orphaned_drivers only calls this for a
+# unit that did NOT match our own "pr-loop-driver-$repo_slug-" prefix, and
+# only ADOPTS the result when count_registered_repos reports exactly one
+# registered repo on this Unix user (the migration rule from issue #227 — an
+# unslugged unit carries no repo identity, so it is only safe to assume it's
+# ours when there is no OTHER repo it could possibly belong to).
+#
+# The trailing digit-run check on $rest in every arm below is the thing that
+# keeps this from misfiring on a DIFFERENT repo's SLUGGED unit whose slug
+# happens to start with one of these literal fragments — e.g. a slug "prod"
+# produces "pr-loop-driver-prod-issue99", which (after NOT matching our own
+# prefix) would otherwise satisfy the bare `pr-loop-driver-pr*` shell glob
+# below (its remainder "od-issue99" starts with nothing the glob itself
+# checks) were it not for this digit validation rejecting the non-numeric
+# "od-issue99" remainder outright. Order mirrors verdict_from_unit_name's own
+# (cifix-pr/commentfix-pr/rebase-pr/resume-issue before the bare pr*/issue*
+# shapes) for the identical disambiguation reason documented there.
+verdict_from_legacy_unit_name() {
+  local unit="${1%.service}" rest
+  case "$unit" in
+    pr-loop-driver-resume-issue*)  rest="${unit#pr-loop-driver-resume-issue}"
+      case "$rest" in ''|*[!0-9]*) return 0 ;; esac
+      printf 'resume issue=%s' "$rest" ;;
+    pr-loop-driver-issue*)         rest="${unit#pr-loop-driver-issue}"
+      case "$rest" in ''|*[!0-9]*) return 0 ;; esac
+      printf 'advance issue=%s' "$rest" ;;
+    pr-loop-driver-cifix-pr*)      rest="${unit#pr-loop-driver-cifix-pr}"
+      case "$rest" in ''|*[!0-9]*) return 0 ;; esac
+      printf 'ci-fix pr=%s' "$rest" ;;
+    pr-loop-driver-commentfix-pr*) rest="${unit#pr-loop-driver-commentfix-pr}"
+      case "$rest" in ''|*[!0-9]*) return 0 ;; esac
+      printf 'comment-fix pr=%s' "$rest" ;;
+    pr-loop-driver-rebase-pr*)     rest="${unit#pr-loop-driver-rebase-pr}"
+      case "$rest" in ''|*[!0-9]*) return 0 ;; esac
+      printf 'rebase pr=%s' "$rest" ;;
+    pr-loop-driver-pr*)            rest="${unit#pr-loop-driver-pr}"
+      case "$rest" in ''|*[!0-9]*) return 0 ;; esac
+      printf 'feedback pr=%s' "$rest" ;;
+    *) return 0 ;;
+  esac
+}
+
+# --- how many repos are "registered" (armed) for this Unix user ------------
+# issue #227 migration rule: a legacy (pre-slug) driver unit carries no repo
+# identity, so adopting it on reattach is only safe when there is exactly ONE
+# such repo -- that's the only case where "whose driver is this?" has an
+# unambiguous answer. There is no separate repo registry anywhere in this
+# codebase; arm-loop.sh installs exactly one PERSISTENT `pr-loop-<slug>.service`
+# unit FILE per armed repo (never a transient `pr-loop-driver-*` unit, which
+# this codebase always spawns via `systemd-run --collect` and so never leaves
+# a unit FILE behind) -- counting those installed unit files via
+# `list-unit-files` (not `list-units`, so a currently-stopped/disarmed repo
+# still counts as "registered", not just a currently-running one) is the most
+# faithful available equivalent of a registry in this codebase. The
+# `grep -v '^pr-loop-driver-'` is defensive belt-and-suspenders (transient
+# units are never in list-unit-files to begin with, per the above) rather
+# than load-bearing. Prints 0 (not an error) when systemctl is unavailable --
+# every caller already gates on `command -v systemctl` first.
+count_registered_repos() {
+  command -v systemctl >/dev/null 2>&1 || { printf '0'; return 0; }
+  systemctl --user list-unit-files --no-legend --plain 'pr-loop-*.service' 2>/dev/null \
+    | awk '{print $1}' | grep -vc '^pr-loop-driver-'
+}
+
 # --- list currently active/activating pr-loop-driver-* units ---------------
-# No-op (prints nothing, never fails) when systemd/`systemctl --user` isn't
-# usable here — every caller of this treats an empty result as "nothing to
-# re-attach to", which is exactly correct in a non-systemd environment.
+# Deliberately globs `pr-loop-driver-*` ACROSS THE WHOLE user manager, not
+# just this repo's own `pr-loop-driver-$repo_slug-*` units (issue #227) --
+# reattach_orphaned_drivers needs to SEE every other repo's active driver
+# units too, in order to log and skip them explicitly rather than silently
+# never considering them at all. The slug-based filtering (ours / a different
+# repo's / legacy-unslugged) happens entirely in reattach_orphaned_drivers,
+# not here. No-op (prints nothing, never fails) when systemd/`systemctl
+# --user` isn't usable here — every caller of this treats an empty result as
+# "nothing to re-attach to", which is exactly correct in a non-systemd
+# environment.
 list_active_driver_units() {
   command -v systemctl >/dev/null 2>&1 || return 0
   systemctl --user list-units --no-legend --plain --state=active,activating \
@@ -493,26 +619,55 @@ wait_for_driver_unit() {
   fi
 }
 
-# --- startup re-attach (issue #119 pt 3) ------------------------------------
+# --- startup re-attach (issue #119 pt 3; issue #227 pt repo slug) ----------
 # Called ONCE from main(), before the first run_once: a driver left running by
 # a NOW-DEAD daemon process (the whole point of #119 — its lifetime is no
 # longer tied to the daemon's) must never be double-spawned, and must never be
 # silently forgotten either (a naive tick would just see no local branch yet
 # and re-advance the same issue). Instead: find every still-active
-# `pr-loop-driver-*` unit, WAIT for each to finish (blocking, like the
+# `pr-loop-driver-*` unit ACROSS THE WHOLE Unix user (list_active_driver_units
+# deliberately doesn't filter by slug), WAIT for each unit that is OURS (or
+# safely attributable to us, see below) to finish (blocking, like the
 # daemon's own `systemd-run --wait` would have), then run the exact same
-# post-exit verify + ledger path a fresh run_driver exit would have. No-op
-# when systemd/`systemctl --user` is unavailable.
+# post-exit verify + ledger path a fresh run_driver exit would have. A unit
+# NOT ours is either (a) a different repo's SLUGGED unit — always left
+# strictly alone, this daemon must never wait on/ledger/reap another repo's
+# driver — or (b) a legacy (pre issue #227, unslugged) unit, adopted ONLY
+# when count_registered_repos reports exactly one repo registered on this
+# user (the migration rule: an unslugged unit carries no repo identity, so
+# guessing whose it is is only safe when there is no OTHER repo it could
+# possibly belong to). No-op when systemd/`systemctl --user` is unavailable.
 reattach_orphaned_drivers() {
   command -v systemctl >/dev/null 2>&1 || return 0
+  local our_prefix="pr-loop-driver-$repo_slug-"
   local unit
   while IFS= read -r unit; do
     [ -n "$unit" ] || continue
-    local verdict; verdict="$(verdict_from_unit_name "$unit")"
-    if [ -z "$verdict" ]; then
-      log "startup re-attach: active unit '$unit' doesn't match the pr-loop-driver-<issueN|prN|cifix-prN|resume-issueN> naming — leaving it to systemd, not re-attaching"
-      continue
-    fi
+    local verdict=""
+    case "$unit" in
+      "$our_prefix"*)
+        verdict="$(verdict_from_unit_name "$unit")"
+        if [ -z "$verdict" ]; then
+          log "startup re-attach: active unit '$unit' carries this repo's own slug ($repo_slug) but doesn't match the <issueN|prN|cifix-prN|resume-issueN> naming — leaving it to systemd, not re-attaching"
+          continue
+        fi
+        ;;
+      *)
+        local legacy_verdict; legacy_verdict="$(verdict_from_legacy_unit_name "$unit")"
+        if [ -z "$legacy_verdict" ]; then
+          log "startup re-attach: active unit '$unit' does not carry this repo's slug ($repo_slug) and isn't legacy-shaped either — presumably a different repo's driver, leaving it to its own daemon"
+          continue
+        fi
+        local n_repos; n_repos="$(count_registered_repos)"
+        if [ "$n_repos" = "1" ]; then
+          verdict="$legacy_verdict"
+          log "startup re-attach: legacy unslugged unit '$unit' adopted ($legacy_verdict) — exactly one repo ($repo_slug) is registered on this user"
+        else
+          log "startup re-attach: legacy unslugged unit '$unit' left alone ($legacy_verdict) — $n_repos repos are registered on this user, cannot safely attribute it to '$repo_slug'"
+          continue
+        fi
+        ;;
+    esac
     log "startup re-attach: found active driver unit '$unit' from a previous daemon ($verdict) — waiting instead of spawning a new one"
     local rc; rc="$(wait_for_driver_unit "$unit")"
     local ts; ts="$(date -u +%FT%TZ)"
