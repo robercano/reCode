@@ -217,6 +217,32 @@ check "verdict_from_unit_name: pr-loop-driver-<slug>-resume-issue42.service is N
 vun_foreign="$(verdict_from_unit_name 'pr-loop-driver-some-other-repo-issue42.service')"
 check "verdict_from_unit_name: a unit NOT carrying this repo's own slug prefix prints nothing (not mistaken for ours)" [ -z "$vun_foreign" ]
 
+# --- issue #232 review finding: verdict_from_unit_name rejects a FOREIGN
+# repo's slug even when that foreign slug simply EXTENDS our own slug as a
+# literal byte-prefix (e.g. our slug "my" vs a foreign repo slugged
+# "my-proj") -- a bare "starts with our own prefix" check would wrongly
+# accept these (the remainder happens to start with a shape keyword like
+# "pr" or "issue" too); the strict all-digit remainder validation is what
+# correctly rejects them instead of misparsing a bogus verdict like
+# "feedback pr=oj-issue5".
+saved_repo_slug_overlap="$repo_slug"
+
+repo_slug="my"
+vun_overlap_my="$(verdict_from_unit_name 'pr-loop-driver-my-proj-issue5.service')"
+check "verdict_from_unit_name: slug 'my' vs foreign 'pr-loop-driver-my-proj-issue5' -> empty (prefix-overlap, not feedback pr=oj-issue5)" [ -z "$vun_overlap_my" ]
+
+repo_slug="foo"
+vun_overlap_foo="$(verdict_from_unit_name 'pr-loop-driver-foo-issues-pr3.service')"
+check "verdict_from_unit_name: slug 'foo' vs foreign 'pr-loop-driver-foo-issues-pr3' -> empty (prefix-overlap via the issue* shape)" [ -z "$vun_overlap_foo" ]
+
+repo_slug="a"
+vun_overlap_a1="$(verdict_from_unit_name 'pr-loop-driver-a-b-issue5.service')"
+check "verdict_from_unit_name: slug 'a' vs foreign 'pr-loop-driver-a-b-issue5' -> empty (prefix-overlap, foreign repo 'a-b')" [ -z "$vun_overlap_a1" ]
+vun_overlap_a2="$(verdict_from_unit_name 'pr-loop-driver-a-pr-issue5.service')"
+check "verdict_from_unit_name: slug 'a' vs foreign 'pr-loop-driver-a-pr-issue5' -> empty (prefix-overlap via the bare pr* shape)" [ -z "$vun_overlap_a2" ]
+
+repo_slug="$saved_repo_slug_overlap"
+
 # --- issue #227: hyphenated slugs parse via prefix-stripping, not splitting
 # on hyphens. Temporarily override the sourced $repo_slug to exercise a slug
 # that itself contains a hyphen (e.g. a repo dir named "my-cool-repo") --
@@ -1268,6 +1294,93 @@ ledger18="$dir18/.claude/state/loop-runs.log"
 check "scenario 18: no ledger line for the legacy driver (no verdict=advance issue=400)" bash -c '! grep -q "issue=400" "$1"' _ "$ledger18"
 check "scenario 18: startup env-error is the ONLY ledger line (no reattach happened)" bash -c '
   [ "$(wc -l < "$1" 2>/dev/null || echo 0)" -eq 1 ] && grep -q "verdict=startup .*result=env-error" "$1"' _ "$ledger18"
+
+# ---------------------------------------------------------------------------
+# 19. Prefix-overlap foreign slug ignored by startup re-attach (issue #232
+#     review finding): this fixture's own basename is "my" (slug "my"), so
+#     its own prefix is "pr-loop-driver-my-". An active unit
+#     "pr-loop-driver-my-proj-issue5.service" belongs to an UNRELATED repo
+#     slugged "my-proj" -- its name happens to start with this fixture's own
+#     prefix, and its remainder ("proj-issue5") even satisfies the bare shell
+#     glob `pr*` (it only checks the leading two characters). Before this
+#     fix, verdict_from_unit_name would have misparsed this as
+#     "feedback pr=oj-issue5" and reattach_orphaned_drivers would have waited
+#     on / ledgered someone else's driver. Assert: it is NEVER waited on (no
+#     is-active/show query), never ledgered, and the ledger stays unpolluted
+#     (only the startup env-error line).
+# ---------------------------------------------------------------------------
+dir19="$(new_fixture my "#!/usr/bin/env bash
+echo 'cadence=IDLE cron=*/15 * * * *'
+echo 'loop-event: action=none'
+exit 0")"
+fake_bin "$dir19" systemctl '#!/usr/bin/env bash
+echo "systemctl-args:$*" >> "'"$dir19"'/systemctl.calls"
+case "$*" in
+  *list-units*)
+    echo "pr-loop-driver-my-proj-issue5.service loaded active running overlapping foreign repo my-proj"
+    exit 0
+    ;;
+  *) exit 0 ;;
+esac'
+run_daemon_once "$dir19" >/dev/null 2>&1
+check "scenario 19 (prefix-overlap foreign slug): the overlapping unit was NEVER polled via is-active (never waited on)" bash -c '! grep -q "is-active" "$1"' _ "$dir19/systemctl.calls"
+ledger19="$dir19/.claude/state/loop-runs.log"
+check "scenario 19: no ledger line for the foreign driver (no verdict=feedback pr=oj-issue5 or similar misparse)" bash -c '! grep -q "oj-issue5" "$1"' _ "$ledger19"
+check "scenario 19: startup env-error is the ONLY ledger line (no reattach happened, ledger unpolluted)" bash -c '
+  [ "$(wc -l < "$1" 2>/dev/null || echo 0)" -eq 1 ] && grep -q "verdict=startup .*result=env-error" "$1"' _ "$ledger19"
+
+# ---------------------------------------------------------------------------
+# 20. count_registered_repos counts a TRANSIENT pr-loop-driver-* unit listed
+#     in list-unit-files (issue #232 review finding: real systemd 259 DOES
+#     list a transient unit there while active/pending GC, e.g.
+#     "pr-loop-driver-issue227.service transient -") -- the
+#     grep -v '^pr-loop-driver-' filter must still exclude it from the
+#     registered-repo count. Exercised indirectly via a legacy-adoption
+#     re-attach scenario: list-unit-files reports ONE real persistent daemon
+#     unit PLUS one transient driver unit; the legacy unit must still be
+#     adopted (count must read as 1, not 2).
+# ---------------------------------------------------------------------------
+dir20="$(new_fixture scenario20 "#!/usr/bin/env bash
+echo 'cadence=IDLE cron=*/15 * * * *'
+echo 'loop-event: action=none'
+exit 0")"
+fake_bin "$dir20" systemctl '#!/usr/bin/env bash
+echo "systemctl-args:$*" >> "'"$dir20"'/systemctl.calls"
+case "$*" in
+  *list-units*)
+    echo "pr-loop-driver-issue450.service loaded active running legacy unslugged driver"
+    exit 0
+    ;;
+  *list-unit-files*)
+    printf "pr-loop-scenario20.service enabled\npr-loop-driver-issue450.service transient -\n"
+    exit 0
+    ;;
+  *is-active*)
+    echo "failed"
+    exit 1
+    ;;
+  *"-p ExecMainCode"*)
+    echo "exited"
+    exit 0
+    ;;
+  *"-p ExecMainStatus"*)
+    echo "0"
+    exit 0
+    ;;
+esac
+exit 0'
+fake_bin "$dir20" claude '#!/usr/bin/env bash
+echo "claude-should-not-run" >> "'"$dir20"'/claude.should-not-run"
+exit 0'
+fake_bot_gh "$dir20" '#!/usr/bin/env bash
+echo "451"
+exit 0'
+out20="$(run_daemon_once "$dir20" 2>&1)"
+check "scenario 20 (transient unit in list-unit-files): the legacy unit was still adopted (count_registered_repos correctly reads 1, not 2)" bash -c 'printf "%s" "$1" | grep -qi "adopted"' _ "$out20"
+check "scenario 20: claude was NEVER invoked (re-attached, not re-spawned)" [ ! -f "$dir20/claude.should-not-run" ]
+ledger20="$dir20/.claude/state/loop-runs.log"
+check "scenario 20: ledger records the adopted legacy verdict, reattached=true" bash -c '
+  grep -Eq "^pid=unknown session=unknown verdict=advance issue=450 ts=[0-9T:Z-]+ result=exit rc=0 pr=451 reattached=true$" "$1"' _ "$ledger20"
 
 echo ""
 if [ "$fail" -eq 0 ]; then

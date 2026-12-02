@@ -66,10 +66,16 @@ repo_slug() {
 # helper, since loop-halt.sh is a standalone ops CLI that doesn't source
 # loop-daemon.sh. See loop-daemon.sh's own comment for the full rationale:
 # arm-loop.sh installs exactly one PERSISTENT pr-loop-<slug>.service unit
-# FILE per armed repo (a transient pr-loop-driver-* unit, spawned with
-# --collect, never shows up in list-unit-files), so counting those unit files
-# is the most faithful available equivalent of a repo registry in this
-# codebase.
+# FILE per armed repo, so counting those unit files is the most faithful
+# available equivalent of a repo registry in this codebase. The
+# `grep -v '^pr-loop-driver-'` IS LOAD-BEARING, not merely defensive: a
+# transient driver unit (spawned via `systemd-run --collect`) has no
+# persistent unit FILE, but real systemd (observed on systemd 259) still
+# lists it as a TRANSIENT entry in `list-unit-files` while active/pending GC
+# (e.g. "pr-loop-driver-issue227.service transient -") -- without this
+# filter, every currently-active driver would inflate the registered-repo
+# count by one, corrupting the exactly-one-repo migration check
+# stop_all_drivers relies on.
 count_registered_repos() {
   systemctl --user list-unit-files --no-legend --plain 'pr-loop-*.service' 2>/dev/null \
     | awk '{print $1}' | grep -vc '^pr-loop-driver-'
@@ -100,6 +106,51 @@ is_legacy_driver_unit() {
   esac
 }
 
+# --- does $1 (the remainder AFTER stripping our own
+# "pr-loop-driver-<slug>-" prefix) look like one of the six valid driver
+# shapes with a non-empty, all-digit <N>? (issue #232 review finding:
+# prefix-overlap collision) ---------------------------------------------------
+# Exact-shape mirror of loop-daemon.sh's verdict_from_unit_name parsing --
+# duplicated here (not sourced; loop-halt.sh is a standalone ops CLI) with a
+# cross-reference comment instead, same convention as is_legacy_driver_unit
+# above and count_registered_repos. Keep both in sync by hand if either ever
+# changes.
+#
+# WHY THIS IS LOAD-BEARING: a bare "starts with our own prefix" check (as
+# stop_all_drivers used to do, before this fix) is NOT enough to prove a unit
+# is ours -- one repo's slug can be a literal byte-PREFIX of a totally
+# unrelated repo's slug. E.g. this repo's slug "a" produces our own prefix
+# "pr-loop-driver-a-", which is ALSO a literal prefix of a different repo
+# (slug "a-b")'s own unit "pr-loop-driver-a-b-issue5" -- a naive prefix match
+# would wrongly let this repo's loop-halt.sh stop that OTHER repo's driver.
+# The fix: after stripping our own prefix, require the remainder to be
+# EXACTLY one of the six shape keywords immediately followed by a run of
+# digits and NOTHING else. "a-b"'s remainder under OUR prefix is "b-issue5",
+# which matches no shape keyword at all and is correctly rejected. This is
+# also what proves no collision is possible in general: the ONLY way a
+# foreign repo's unit passes this check is if its entire text after OUR
+# prefix is character-for-character one of our own driver_unit_name outputs,
+# which requires the foreign slug to equal ours exactly -- i.e. it isn't
+# actually a different repo at all. See loop-daemon.sh's
+# verdict_from_unit_name comment for the identical argument spelled out in
+# full on the daemon side of this same fix.
+driver_unit_remainder_ok() {
+  local rest="$1" n
+  case "$rest" in
+    resume-issue*)  n="${rest#resume-issue}" ;;
+    issue*)         n="${rest#issue}" ;;
+    cifix-pr*)      n="${rest#cifix-pr}" ;;
+    commentfix-pr*) n="${rest#commentfix-pr}" ;;
+    rebase-pr*)     n="${rest#rebase-pr}" ;;
+    pr*)            n="${rest#pr}" ;;
+    *) return 1 ;;
+  esac
+  case "$n" in
+    ''|*[!0-9]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
 stop_unit() {
   local unit="$1"
   log "stopping $unit"
@@ -110,10 +161,16 @@ stop_unit() {
   fi
 }
 
-# --- stop every driver unit belonging to THIS repo's slug (issue #227) -----
+# --- stop every driver unit belonging to THIS repo's slug (issue #227;
+# issue #232 review finding: prefix-overlap collision) ----------------------
 # Lists pr-loop-driver-* ACROSS THE WHOLE Unix user (same as
 # loop-daemon.sh's list_active_driver_units), then per-unit: stop it if it
-# carries OUR slug; otherwise it's either a different repo's slugged unit
+# carries OUR slug AND the remainder after that prefix strictly parses as one
+# of the six valid driver shapes (driver_unit_remainder_ok above -- a bare
+# prefix match is NOT enough, see that function's own comment: slug "a"'s
+# prefix "pr-loop-driver-a-" is also a literal prefix of an unrelated repo
+# slugged "a-b"'s own units, so this validates the FULL remainder before
+# stopping anything); otherwise it's either a different repo's slugged unit
 # (ALWAYS left alone) or a legacy unslugged unit (stopped only when exactly
 # one repo is registered on this user -- same migration rule
 # reattach_orphaned_drivers uses) or neither (left alone, logged).
@@ -128,12 +185,18 @@ stop_all_drivers() {
     return 0
   fi
   local n_repos=""
-  local u
+  local u rest
   while IFS= read -r u; do
     [ -n "$u" ] || continue
     case "$u" in
       "$our_prefix"*)
-        stop_unit "$u"
+        rest="${u%.service}"
+        rest="${rest#"$our_prefix"}"
+        if driver_unit_remainder_ok "$rest"; then
+          stop_unit "$u"
+        else
+          log "unit '$u' carries this repo's own slug prefix ($our_prefix) but its remainder does not match the <issueN|resume-issueN|prN|cifix-prN|commentfix-prN|rebase-prN> shape -- leaving it alone (likely an unrelated repo whose slug happens to extend ours, e.g. '$slug' vs a foreign '$slug-...')"
+        fi
         ;;
       pr-loop-driver-*)
         if is_legacy_driver_unit "$u"; then

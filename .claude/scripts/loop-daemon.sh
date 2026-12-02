@@ -446,11 +446,30 @@ verify_and_classify_post_exit() {
 # comparison above only concerns the literal text AFTER the fixed
 # "pr-loop-driver-<slug>-" prefix, which is identical and constant across all
 # six for a given daemon — inserting the slug shifts where that prefix ends,
-# but never changes what follows it for one shape vs another. A DIFFERENT
-# repo's daemon (a different <slug>) produces unit names with a different
-# prefix entirely, so its drivers can never collide with — or be mistaken
-# for — this daemon's own (see verdict_from_unit_name's own prefix check
-# below, and reattach_orphaned_drivers' cross-repo handling).
+# but never changes what follows it for one shape vs another.
+#
+# A DIFFERENT repo's daemon (a different <slug>) is NOT automatically immune
+# from collision just because its unit names carry a different prefix
+# (issue #232 review finding): one slug CAN be a literal byte-prefix of a
+# totally unrelated slug — e.g. slug "a" produces prefix "pr-loop-driver-a-",
+# which IS a literal prefix of slug "a-b"'s own
+# "pr-loop-driver-a-b-issue5" — so a NAIVE "starts with our prefix" check is
+# not enough to tell the two repos' units apart on its own. What actually
+# guarantees no collision is verdict_from_unit_name's STRICT remainder
+# validation (every arm requires an exact `<shape-keyword><digits>` match,
+# digits non-empty and digits-only, after stripping the prefix): for a
+# foreign repo's unit to be accepted here, its ENTIRE text after our own
+# "pr-loop-driver-<slug>-" prefix must be exactly one of our six shape
+# keywords immediately followed by a run of digits and nothing else — which
+# means the foreign unit's full name is character-for-character identical to
+# a name OUR OWN driver_unit_name could have produced, which in turn requires
+# the foreign repo's slug to equal ours exactly (slug "a-b"'s remainder after
+# OUR "pr-loop-driver-a-" prefix is "b-issue5", which fails the digit check
+# and is correctly rejected; it would only pass if the foreign slug were "a"
+# itself, i.e. not actually a different repo at all). See
+# verdict_from_unit_name's own comment below for the full argument, and
+# loop-halt.sh's `driver_unit_remainder_ok` for the identical reasoning
+# applied to the ops-CLI side of this same fix.
 driver_unit_name() {
   case "$1" in
     "advance issue="*)     printf 'pr-loop-driver-%s-issue%s' "$repo_slug" "${1#advance issue=}" ;;
@@ -464,7 +483,7 @@ driver_unit_name() {
 }
 
 # --- reverse of driver_unit_name: unit name -> verdict (issue #119 pt 3;
-# issue #227 pt repo slug) ----------------------------------------------------
+# issue #227 pt repo slug; issue #232 review pt prefix-overlap collision) ----
 # Prints nothing (not an error) for a unit name that doesn't carry THIS
 # daemon's own "pr-loop-driver-$repo_slug-" prefix, or that carries it but
 # doesn't match the expected shape after it — reattach_orphaned_drivers skips
@@ -476,17 +495,41 @@ driver_unit_name() {
 # strips the KNOWN, exact "pr-loop-driver-$repo_slug-" prefix as one literal
 # string rather than splitting on hyphens positionally — a slug like
 # "my-repo" must not be confused with a plain "my" slug plus a leftover
-# "repo-" fragment. The `cifix-pr*`/`commentfix-pr*` arms (checked against the
-# REMAINDER after the prefix) MUST be checked before `pr*` would even matter
-# for disambiguation (it doesn't here — neither "cifix-pr..." nor
-# "commentfix-pr..." ever matches the plain "pr..." prefix pattern either
-# way — but the ordering keeps all three non-advance arms visually adjacent to
-# their distinct name shapes in driver_unit_name above, so the pairing stays
-# obvious on read). Same reasoning for `resume-issue*`: it can never be
-# shadowed by `issue*` (the literal "resume-issue" vs bare "issue" means
-# neither is ever a prefix of the other), but it's placed right after the
-# advance arm anyway to keep it visually adjacent to its distinct name shape
-# in driver_unit_name above.
+# "repo-" fragment.
+#
+# PREFIX-OVERLAP COLLISION (issue #232 review finding): a bare prefix match on
+# "$prefix"* is NOT enough on its own — one slug can be a literal PREFIX of a
+# completely different, unrelated slug (e.g. slug "my" vs a foreign repo
+# slugged "my-proj"; slug "foo" vs a foreign "foo-issues"). After stripping
+# OUR OWN "pr-loop-driver-$repo_slug-" prefix, the remainder of a foreign
+# unit like "pr-loop-driver-my-proj-issue5" is "proj-issue5", which the bare
+# shell glob `pr*` WOULD match (it only checks the leading two characters
+# "pr"), wrongly producing "feedback pr=oj-issue5". The fix, mirrored exactly
+# from verdict_from_legacy_unit_name's own digit-validation below: every arm
+# strips its literal shape keyword from the remainder and then REQUIRES what's
+# left to be a non-empty, all-digit <N> (`case ... in ''|*[!0-9]*) return 0`).
+# "proj-issue5" fails this check ("oj-issue5" is not all-digits) and is
+# correctly rejected rather than misparsed. This is also exactly what makes
+# the prefix check above collision-safe in general: an "our_prefix"* match
+# alone only proves the foreign unit's name happens to start with the same
+# literal bytes as ours (true whenever the foreign slug extends ours with a
+# "-" and more characters) — it's the strict <shape><digits>-only remainder
+# requirement, not the prefix match, that guarantees a foreign slug can never
+# be mistaken for ours: the only way the remainder validates is if the
+# foreign unit's FULL post-prefix text is exactly one of our six literal
+# shape keywords followed by digits, i.e. the foreign unit name is
+# character-for-character identical to a name OUR OWN driver_unit_name could
+# have produced, which requires the foreign slug to equal $repo_slug exactly
+# (see loop-halt.sh's `stop_all_drivers`/`driver_unit_remainder_ok` for the
+# identical argument applied to the ops-CLI side of this same fix).
+#
+# Order of arms below: `resume-issue*` before `issue*`, and
+# `cifix-pr*`/`commentfix-pr*`/`rebase-pr*` before the bare `pr*` — mirrors
+# verdict_from_legacy_unit_name's own arm order for the identical shape set,
+# even though (as documented there) none of these six shapes can ever shadow
+# another regardless of order (no shape's literal keyword is a prefix of a
+# different shape's keyword) — keeping the order identical just keeps the two
+# functions visually easy to diff against each other.
 verdict_from_unit_name() {
   local unit="${1%.service}"
   local prefix="pr-loop-driver-$repo_slug-"
@@ -494,14 +537,26 @@ verdict_from_unit_name() {
     "$prefix"*) : ;;
     *) return 0 ;;
   esac
-  local rest="${unit#"$prefix"}"
+  local rest="${unit#"$prefix"}" n
   case "$rest" in
-    issue*)         printf 'advance issue=%s' "${rest#issue}" ;;
-    resume-issue*)  printf 'resume issue=%s' "${rest#resume-issue}" ;;
-    cifix-pr*)      printf 'ci-fix pr=%s' "${rest#cifix-pr}" ;;
-    commentfix-pr*) printf 'comment-fix pr=%s' "${rest#commentfix-pr}" ;;
-    rebase-pr*)     printf 'rebase pr=%s' "${rest#rebase-pr}" ;;
-    pr*)            printf 'feedback pr=%s' "${rest#pr}" ;;
+    resume-issue*)  n="${rest#resume-issue}"
+      case "$n" in ''|*[!0-9]*) return 0 ;; esac
+      printf 'resume issue=%s' "$n" ;;
+    issue*)         n="${rest#issue}"
+      case "$n" in ''|*[!0-9]*) return 0 ;; esac
+      printf 'advance issue=%s' "$n" ;;
+    cifix-pr*)      n="${rest#cifix-pr}"
+      case "$n" in ''|*[!0-9]*) return 0 ;; esac
+      printf 'ci-fix pr=%s' "$n" ;;
+    commentfix-pr*) n="${rest#commentfix-pr}"
+      case "$n" in ''|*[!0-9]*) return 0 ;; esac
+      printf 'comment-fix pr=%s' "$n" ;;
+    rebase-pr*)     n="${rest#rebase-pr}"
+      case "$n" in ''|*[!0-9]*) return 0 ;; esac
+      printf 'rebase pr=%s' "$n" ;;
+    pr*)            n="${rest#pr}"
+      case "$n" in ''|*[!0-9]*) return 0 ;; esac
+      printf 'feedback pr=%s' "$n" ;;
     *)              : ;;
   esac
 }
@@ -565,9 +620,14 @@ verdict_from_legacy_unit_name() {
 # `list-unit-files` (not `list-units`, so a currently-stopped/disarmed repo
 # still counts as "registered", not just a currently-running one) is the most
 # faithful available equivalent of a registry in this codebase. The
-# `grep -v '^pr-loop-driver-'` is defensive belt-and-suspenders (transient
-# units are never in list-unit-files to begin with, per the above) rather
-# than load-bearing. Prints 0 (not an error) when systemctl is unavailable --
+# `grep -v '^pr-loop-driver-'` IS LOAD-BEARING, not merely defensive: a
+# transient unit spawned via `systemd-run --collect` has no persistent unit
+# FILE, but real systemd (observed on systemd 259) still lists it as a
+# TRANSIENT entry in `list-unit-files` while it's active or pending GC (e.g.
+# "pr-loop-driver-issue227.service transient -") — without this filter, every
+# currently-active driver would inflate the registered-repo count by one,
+# corrupting the exactly-one-repo migration check reattach_orphaned_drivers
+# relies on. Prints 0 (not an error) when systemctl is unavailable --
 # every caller already gates on `command -v systemctl` first.
 count_registered_repos() {
   command -v systemctl >/dev/null 2>&1 || { printf '0'; return 0; }

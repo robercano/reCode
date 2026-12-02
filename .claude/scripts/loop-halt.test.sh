@@ -294,6 +294,65 @@ check "scenario 13 (hyphenated slug): stopped our own hyphenated-slug unit" bash
 check "scenario 13: NEVER stopped the different hyphenated-slug unit" bash -c '
   ! grep -qF "stop pr-loop-driver-my-other-repo-issue66" "$1"' _ "$dir13/systemctl.calls"
 
+# ---------------------------------------------------------------------------
+# 14. Prefix-overlap collision (issue #232 review finding): --drivers as repo
+#     slug "a" must leave "pr-loop-driver-a-b-issue5" (an UNRELATED repo
+#     slugged "a-b") strictly alone, while still stopping its own
+#     "pr-loop-driver-a-issue5". A bare "starts with our own prefix
+#     pr-loop-driver-a-" check would wrongly match BOTH units; only the
+#     strict <shape><digits>-only remainder validation (driver_unit_remainder_ok)
+#     tells them apart -- "a-b-issue5"'s remainder "b-issue5" matches no
+#     valid shape at all.
+# ---------------------------------------------------------------------------
+dir14="$(new_fixture a)"
+fake_systemctl "$dir14" '
+case "$*" in
+  *list-units*)
+    echo "pr-loop-driver-a-issue5.service loaded active running ours"
+    echo "pr-loop-driver-a-b-issue5.service loaded active running unrelated repo a-b"
+    exit 0
+    ;;
+  *) exit 0 ;;
+esac'
+out14="$(run_halt "$dir14" --drivers 2>&1)"
+check "scenario 14 (prefix-overlap): stopped our own pr-loop-driver-a-issue5" bash -c '
+  grep -qF "stop pr-loop-driver-a-issue5" "$1"' _ "$dir14/systemctl.calls"
+check "scenario 14: NEVER stopped the unrelated repo'\''s pr-loop-driver-a-b-issue5 (prefix overlap, not actually ours)" bash -c '
+  ! grep -qF "stop pr-loop-driver-a-b-issue5" "$1"' _ "$dir14/systemctl.calls"
+check "scenario 14: log explains the overlapping unit was left alone" bash -c '
+  printf "%s" "$1" | grep -qi "does not match"' _ "$out14"
+
+# ---------------------------------------------------------------------------
+# 15. count_registered_repos excludes a TRANSIENT pr-loop-driver-* unit even
+#     when real systemd ALSO lists it in list-unit-files (issue #232 review
+#     finding: observed on systemd 259, a transient --collect unit shows up
+#     there as e.g. "pr-loop-driver-issue99.service transient -" while
+#     active/pending GC -- the grep -v '^pr-loop-driver-' filter is
+#     load-bearing, not merely defensive). Same shape as scenario 11 (legacy
+#     unit adopted when exactly one repo is registered), but list-unit-files
+#     here ALSO reports a transient driver line alongside the one real
+#     persistent daemon unit -- the count must still read as 1, not 2, or
+#     the legacy unit would be wrongly left alone.
+# ---------------------------------------------------------------------------
+dir15="$(new_fixture scenario15)"
+fake_systemctl "$dir15" '
+case "$*" in
+  *list-units*)
+    echo "pr-loop-driver-issue99.service loaded active running legacy unslugged"
+    exit 0
+    ;;
+  *list-unit-files*)
+    printf "pr-loop-scenario15.service enabled\npr-loop-driver-issue99.service transient -\n"
+    exit 0
+    ;;
+  *) exit 0 ;;
+esac'
+out15="$(run_halt "$dir15" --drivers 2>&1)"
+check "scenario 15 (transient unit in list-unit-files): the legacy unit was still stopped (count_registered_repos correctly reads 1, not 2)" bash -c '
+  grep -qF "stop pr-loop-driver-issue99" "$1"' _ "$dir15/systemctl.calls"
+check "scenario 15: log says the legacy unit was stopped because exactly one repo is registered" bash -c '
+  printf "%s" "$1" | grep -qi "exactly one repo"' _ "$out15"
+
 echo ""
 if [ "$fail" -eq 0 ]; then
   echo "loop-halt.test.sh: PASS ($ok checks)"
