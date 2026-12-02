@@ -167,54 +167,55 @@ vp_resume="$(verify_and_classify_post_exit 'resume issue=42' 0 'result=exit rc=0
 check "verify_and_classify_post_exit: resume verdict passes extra through unchanged (issue #98/#154 -- branch PREDATES this run and may hold real work, never classify it as debris)" [ "$vp_resume" = "result=exit rc=0" ]
 
 # --- driver_unit_name / verdict_from_unit_name (issue #119 pt 1; issue #96;
-# issue #96 part 2; issue #96 part 3; issue #227 pt repo slug) ---------------
+# issue #96 part 2; issue #96 part 3; issue #227 pt repo slug; issue #227
+# review, second pass: DOUBLE hyphen slug/shape separator) ------------------
 # ci-fix, comment-fix, and rebase EACH get their OWN distinct unit name
-# (neither reuses the feedback shape pr-loop-driver-<slug>-pr<N>) so a feedback
+# (neither reuses the feedback shape pr-loop-driver-<slug>--pr<N>) so a feedback
 # driver, a comment-fix driver, a ci-fix driver, and a rebase driver on the
 # SAME PR number can never collide in naming or reattach -- and the reverse
 # mapping must be an exact inverse. $repo_slug is whatever the sourced
 # loop-daemon.sh derived from THIS real repo root (basename, lowercased,
 # sanitized) -- these checks use it verbatim rather than hardcoding a slug,
 # since the real value depends on where this worktree/checkout happens to
-# live.
+# live. The slug/shape separator is a DOUBLE hyphen ("--"), not a single one.
 un_advance="$(driver_unit_name 'advance issue=42')"
-check "driver_unit_name: advance issue=42 -> pr-loop-driver-<slug>-issue42" [ "$un_advance" = "pr-loop-driver-$repo_slug-issue42" ]
+check "driver_unit_name: advance issue=42 -> pr-loop-driver-<slug>--issue42" [ "$un_advance" = "pr-loop-driver-$repo_slug--issue42" ]
 un_feedback="$(driver_unit_name 'feedback pr=9')"
-check "driver_unit_name: feedback pr=9 -> pr-loop-driver-<slug>-pr9" [ "$un_feedback" = "pr-loop-driver-$repo_slug-pr9" ]
+check "driver_unit_name: feedback pr=9 -> pr-loop-driver-<slug>--pr9" [ "$un_feedback" = "pr-loop-driver-$repo_slug--pr9" ]
 un_cifix="$(driver_unit_name 'ci-fix pr=9')"
-check "driver_unit_name: ci-fix pr=9 -> pr-loop-driver-<slug>-cifix-pr9 (distinct from feedback's same PR number)" [ "$un_cifix" = "pr-loop-driver-$repo_slug-cifix-pr9" ]
+check "driver_unit_name: ci-fix pr=9 -> pr-loop-driver-<slug>--cifix-pr9 (distinct from feedback's same PR number)" [ "$un_cifix" = "pr-loop-driver-$repo_slug--cifix-pr9" ]
 check "driver_unit_name: ci-fix and feedback unit names for the SAME PR number never collide" bash -c '[ "$1" != "$2" ]' _ "$un_cifix" "$un_feedback"
 un_commentfix="$(driver_unit_name 'comment-fix pr=9')"
-check "driver_unit_name: comment-fix pr=9 -> pr-loop-driver-<slug>-commentfix-pr9 (distinct from feedback's and ci-fix's same PR number)" [ "$un_commentfix" = "pr-loop-driver-$repo_slug-commentfix-pr9" ]
+check "driver_unit_name: comment-fix pr=9 -> pr-loop-driver-<slug>--commentfix-pr9 (distinct from feedback's and ci-fix's same PR number)" [ "$un_commentfix" = "pr-loop-driver-$repo_slug--commentfix-pr9" ]
 check "driver_unit_name: comment-fix, ci-fix, and feedback unit names for the SAME PR number never collide" bash -c '[ "$1" != "$2" ] && [ "$1" != "$3" ] && [ "$2" != "$3" ]' _ "$un_commentfix" "$un_cifix" "$un_feedback"
 un_rebase="$(driver_unit_name 'rebase pr=9')"
-check "driver_unit_name: rebase pr=9 -> pr-loop-driver-<slug>-rebase-pr9 (distinct from feedback's/ci-fix's/comment-fix's same PR number)" [ "$un_rebase" = "pr-loop-driver-$repo_slug-rebase-pr9" ]
+check "driver_unit_name: rebase pr=9 -> pr-loop-driver-<slug>--rebase-pr9 (distinct from feedback's/ci-fix's/comment-fix's same PR number)" [ "$un_rebase" = "pr-loop-driver-$repo_slug--rebase-pr9" ]
 check "driver_unit_name: rebase, comment-fix, ci-fix, and feedback unit names for the SAME PR number never collide" bash -c '
   [ "$1" != "$2" ] && [ "$1" != "$3" ] && [ "$1" != "$4" ] &&
   [ "$2" != "$3" ] && [ "$2" != "$4" ] && [ "$3" != "$4" ]
 ' _ "$un_rebase" "$un_commentfix" "$un_cifix" "$un_feedback"
 un_resume="$(driver_unit_name 'resume issue=42')"
-check "driver_unit_name: resume issue=42 -> pr-loop-driver-<slug>-resume-issue42 (distinct from advance's SAME issue number, issue #98/#154)" [ "$un_resume" = "pr-loop-driver-$repo_slug-resume-issue42" ]
+check "driver_unit_name: resume issue=42 -> pr-loop-driver-<slug>--resume-issue42 (distinct from advance's SAME issue number, issue #98/#154)" [ "$un_resume" = "pr-loop-driver-$repo_slug--resume-issue42" ]
 check "driver_unit_name: resume and advance unit names for the SAME issue number never collide" bash -c '[ "$1" != "$2" ]' _ "$un_resume" "$un_advance"
 
-vun_advance="$(verdict_from_unit_name "pr-loop-driver-$repo_slug-issue42.service")"
-check "verdict_from_unit_name: pr-loop-driver-<slug>-issue42.service -> advance issue=42 (exact inverse)" [ "$vun_advance" = "advance issue=42" ]
-vun_feedback="$(verdict_from_unit_name "pr-loop-driver-$repo_slug-pr9.service")"
-check "verdict_from_unit_name: pr-loop-driver-<slug>-pr9.service -> feedback pr=9 (exact inverse)" [ "$vun_feedback" = "feedback pr=9" ]
-vun_cifix="$(verdict_from_unit_name "pr-loop-driver-$repo_slug-cifix-pr9.service")"
-check "verdict_from_unit_name: pr-loop-driver-<slug>-cifix-pr9.service -> ci-fix pr=9 (exact inverse)" [ "$vun_cifix" = "ci-fix pr=9" ]
-vun_commentfix="$(verdict_from_unit_name "pr-loop-driver-$repo_slug-commentfix-pr9.service")"
-check "verdict_from_unit_name: pr-loop-driver-<slug>-commentfix-pr9.service -> comment-fix pr=9 (exact inverse)" [ "$vun_commentfix" = "comment-fix pr=9" ]
-vun_rebase="$(verdict_from_unit_name "pr-loop-driver-$repo_slug-rebase-pr9.service")"
-check "verdict_from_unit_name: pr-loop-driver-<slug>-rebase-pr9.service -> rebase pr=9 (exact inverse)" [ "$vun_rebase" = "rebase pr=9" ]
-vun_resume="$(verdict_from_unit_name "pr-loop-driver-$repo_slug-resume-issue42.service")"
-check "verdict_from_unit_name: pr-loop-driver-<slug>-resume-issue42.service -> resume issue=42 (exact inverse, issue #98/#154)" [ "$vun_resume" = "resume issue=42" ]
-check "verdict_from_unit_name: pr-loop-driver-<slug>-resume-issue42.service is NEVER mistaken for an advance verdict" bash -c '[ "$1" != "$2" ]' _ "$vun_resume" "$vun_advance"
+vun_advance="$(verdict_from_unit_name "pr-loop-driver-$repo_slug--issue42.service")"
+check "verdict_from_unit_name: pr-loop-driver-<slug>--issue42.service -> advance issue=42 (exact inverse)" [ "$vun_advance" = "advance issue=42" ]
+vun_feedback="$(verdict_from_unit_name "pr-loop-driver-$repo_slug--pr9.service")"
+check "verdict_from_unit_name: pr-loop-driver-<slug>--pr9.service -> feedback pr=9 (exact inverse)" [ "$vun_feedback" = "feedback pr=9" ]
+vun_cifix="$(verdict_from_unit_name "pr-loop-driver-$repo_slug--cifix-pr9.service")"
+check "verdict_from_unit_name: pr-loop-driver-<slug>--cifix-pr9.service -> ci-fix pr=9 (exact inverse)" [ "$vun_cifix" = "ci-fix pr=9" ]
+vun_commentfix="$(verdict_from_unit_name "pr-loop-driver-$repo_slug--commentfix-pr9.service")"
+check "verdict_from_unit_name: pr-loop-driver-<slug>--commentfix-pr9.service -> comment-fix pr=9 (exact inverse)" [ "$vun_commentfix" = "comment-fix pr=9" ]
+vun_rebase="$(verdict_from_unit_name "pr-loop-driver-$repo_slug--rebase-pr9.service")"
+check "verdict_from_unit_name: pr-loop-driver-<slug>--rebase-pr9.service -> rebase pr=9 (exact inverse)" [ "$vun_rebase" = "rebase pr=9" ]
+vun_resume="$(verdict_from_unit_name "pr-loop-driver-$repo_slug--resume-issue42.service")"
+check "verdict_from_unit_name: pr-loop-driver-<slug>--resume-issue42.service -> resume issue=42 (exact inverse, issue #98/#154)" [ "$vun_resume" = "resume issue=42" ]
+check "verdict_from_unit_name: pr-loop-driver-<slug>--resume-issue42.service is NEVER mistaken for an advance verdict" bash -c '[ "$1" != "$2" ]' _ "$vun_resume" "$vun_advance"
 
 # --- issue #227: verdict_from_unit_name rejects a FOREIGN repo's slug ------
 # A unit carrying some OTHER repo's slug must never be mistaken for one of
 # ours, even when its shape after ITS OWN prefix looks textbook-valid.
-vun_foreign="$(verdict_from_unit_name 'pr-loop-driver-some-other-repo-issue42.service')"
+vun_foreign="$(verdict_from_unit_name 'pr-loop-driver-some-other-repo--issue42.service')"
 check "verdict_from_unit_name: a unit NOT carrying this repo's own slug prefix prints nothing (not mistaken for ours)" [ -z "$vun_foreign" ]
 
 # --- issue #232 review finding: verdict_from_unit_name rejects a FOREIGN
@@ -224,7 +225,11 @@ check "verdict_from_unit_name: a unit NOT carrying this repo's own slug prefix p
 # accept these (the remainder happens to start with a shape keyword like
 # "pr" or "issue" too); the strict all-digit remainder validation is what
 # correctly rejects them instead of misparsing a bogus verdict like
-# "feedback pr=oj-issue5".
+# "feedback pr=oj-issue5". These use the OLD single-hyphen shape deliberately
+# (as if a buggy/legacy sibling produced them) to prove the digit-validation
+# alone was already a second line of defense even before the double-hyphen
+# fix -- see the NEW double-hyphen collision tests further below for the
+# actual defect this fix addresses.
 saved_repo_slug_overlap="$repo_slug"
 
 repo_slug="my"
@@ -241,6 +246,34 @@ check "verdict_from_unit_name: slug 'a' vs foreign 'pr-loop-driver-a-b-issue5' -
 vun_overlap_a2="$(verdict_from_unit_name 'pr-loop-driver-a-pr-issue5.service')"
 check "verdict_from_unit_name: slug 'a' vs foreign 'pr-loop-driver-a-pr-issue5' -> empty (prefix-overlap via the bare pr* shape)" [ -z "$vun_overlap_a2" ]
 
+# --- issue #227 review, second pass: the REAL collision defect a single
+# hyphen separator could not avoid, now fixed by the double hyphen. Our own
+# slug is "a", so our own prefix is "pr-loop-driver-a--". A foreign repo
+# slugged "a-rebase" running a plain "feedback pr=5" driver produces
+# "pr-loop-driver-a-rebase--pr5" -- under the OLD single-hyphen scheme this
+# was BYTE-IDENTICAL to our own "rebase pr=5" unit name
+# ("pr-loop-driver-a-rebase-pr5"); under the double-hyphen fix the two names
+# are no longer even the same STRING (ours is
+# "pr-loop-driver-a--rebase-pr5"), so there is nothing left to disambiguate --
+# the foreign unit doesn't even carry our own "pr-loop-driver-a--" prefix.
+# Same shape for the "a-resume"+issue and "a-cifix"+pr collisions the review
+# called out by name.
+vun_collide_rebase="$(verdict_from_unit_name 'pr-loop-driver-a-rebase--pr5.service')"
+check "verdict_from_unit_name: slug 'a' vs foreign 'pr-loop-driver-a-rebase--pr5' (repo 'a-rebase', feedback pr=5) -> empty, never mistaken for our own rebase pr=5" [ -z "$vun_collide_rebase" ]
+vun_collide_resume="$(verdict_from_unit_name 'pr-loop-driver-a-resume--issue5.service')"
+check "verdict_from_unit_name: slug 'a' vs foreign 'pr-loop-driver-a-resume--issue5' (repo 'a-resume', advance issue=5) -> empty, never mistaken for our own resume issue=5" [ -z "$vun_collide_resume" ]
+vun_collide_cifix="$(verdict_from_unit_name 'pr-loop-driver-a-cifix--pr7.service')"
+check "verdict_from_unit_name: slug 'a' vs foreign 'pr-loop-driver-a-cifix--pr7' (repo 'a-cifix', feedback pr=7) -> empty, never mistaken for our own ci-fix pr=7" [ -z "$vun_collide_cifix" ]
+# And the round-trip proof: OUR OWN rebase/resume/cifix units for the SAME
+# numbers are each a DIFFERENT string from the foreign ones above (no
+# collision left at all, not just "not misparsed").
+un_collide_rebase="$(driver_unit_name 'rebase pr=5')"
+check "driver_unit_name: our own rebase pr=5 (pr-loop-driver-a--rebase-pr5) is a DIFFERENT string from foreign 'pr-loop-driver-a-rebase--pr5'" bash -c '[ "$1" != "$2" ]' _ "$un_collide_rebase" "pr-loop-driver-a-rebase--pr5"
+un_collide_resume="$(driver_unit_name 'resume issue=5')"
+check "driver_unit_name: our own resume issue=5 (pr-loop-driver-a--resume-issue5) is a DIFFERENT string from foreign 'pr-loop-driver-a-resume--issue5'" bash -c '[ "$1" != "$2" ]' _ "$un_collide_resume" "pr-loop-driver-a-resume--issue5"
+un_collide_cifix="$(driver_unit_name 'ci-fix pr=7')"
+check "driver_unit_name: our own ci-fix pr=7 (pr-loop-driver-a--cifix-pr7) is a DIFFERENT string from foreign 'pr-loop-driver-a-cifix--pr7'" bash -c '[ "$1" != "$2" ]' _ "$un_collide_cifix" "pr-loop-driver-a-cifix--pr7"
+
 repo_slug="$saved_repo_slug_overlap"
 
 # --- issue #227: hyphenated slugs parse via prefix-stripping, not splitting
@@ -251,10 +284,10 @@ repo_slug="$saved_repo_slug_overlap"
 saved_repo_slug="$repo_slug"
 repo_slug="my-cool-repo"
 un_hyphen="$(driver_unit_name 'ci-fix pr=77')"
-check "driver_unit_name: hyphenated slug produces pr-loop-driver-my-cool-repo-cifix-pr77" [ "$un_hyphen" = "pr-loop-driver-my-cool-repo-cifix-pr77" ]
+check "driver_unit_name: hyphenated slug produces pr-loop-driver-my-cool-repo--cifix-pr77" [ "$un_hyphen" = "pr-loop-driver-my-cool-repo--cifix-pr77" ]
 vun_hyphen="$(verdict_from_unit_name "$un_hyphen.service")"
 check "verdict_from_unit_name: hyphenated slug round-trips to ci-fix pr=77 (prefix-stripped, not hyphen-split)" [ "$vun_hyphen" = "ci-fix pr=77" ]
-vun_hyphen_foreign="$(verdict_from_unit_name 'pr-loop-driver-my-other-repo-cifix-pr77.service')"
+vun_hyphen_foreign="$(verdict_from_unit_name 'pr-loop-driver-my-other-repo--cifix-pr77.service')"
 check "verdict_from_unit_name: a DIFFERENT hyphenated slug is still rejected as foreign" [ -z "$vun_hyphen_foreign" ]
 repo_slug="$saved_repo_slug"
 
@@ -928,7 +961,7 @@ exec "${args[@]:$((i + 1))}"'
 # 11. Transient systemd unit path (issue #119 pt 1): advance issue=200, a
 #     systemd-run stub IS installed (so `command -v systemd-run` succeeds).
 #     Assert: unit naming derived from the verdict + this repo's own slug
-#     (pr-loop-driver-scenario11-issue200), RuntimeMaxSec threaded from
+#     (pr-loop-driver-scenario11--issue200), RuntimeMaxSec threaded from
 #     LOOP_DRIVER_TIMEOUT, the fail-fast bg-wait
 #     ceiling passed via --setenv, exit-code propagation into the ledger, and
 #     that setsid/timeout (the fallback path) were NEVER invoked.
@@ -952,8 +985,8 @@ echo "205"
 exit 0'
 run_daemon_once_env "$dir11" LOOP_DRIVER_TIMEOUT=45m >/dev/null 2>&1
 check "scenario 11 (systemd-run path): stub was invoked" [ -f "$dir11/systemd-run.args" ]
-check "scenario 11: unit name derived from the verdict + repo slug (pr-loop-driver-scenario11-issue200)" bash -c '
-  grep -qF -- "--unit=pr-loop-driver-scenario11-issue200" "$1"' _ "$dir11/systemd-run.args"
+check "scenario 11: unit name derived from the verdict + repo slug (pr-loop-driver-scenario11--issue200)" bash -c '
+  grep -qF -- "--unit=pr-loop-driver-scenario11--issue200" "$1"' _ "$dir11/systemd-run.args"
 check "scenario 11: RuntimeMaxSec threaded from LOOP_DRIVER_TIMEOUT=45m" bash -c '
   grep -qF -- "RuntimeMaxSec=45m" "$1"' _ "$dir11/systemd-run.args"
 check "scenario 11: CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS passed via --setenv (issue #111 pt 4 preserved)" bash -c '
@@ -987,8 +1020,8 @@ fake_bin "$dir12" claude '#!/usr/bin/env bash
 echo "{\"session_id\":\"sess-201\",\"result\":\"ok\"}"
 exit 0'
 run_daemon_once "$dir12" >/dev/null 2>&1
-check "scenario 12: unit name derived from a feedback verdict + repo slug (pr-loop-driver-scenario12-pr201)" bash -c '
-  grep -qF -- "--unit=pr-loop-driver-scenario12-pr201" "$1"' _ "$dir12/systemd-run.args"
+check "scenario 12: unit name derived from a feedback verdict + repo slug (pr-loop-driver-scenario12--pr201)" bash -c '
+  grep -qF -- "--unit=pr-loop-driver-scenario12--pr201" "$1"' _ "$dir12/systemd-run.args"
 ledger12="$dir12/.claude/state/loop-runs.log"
 check "scenario 12: ledger records the feedback verdict with rc=0 propagated" bash -c '
   grep -Eq "verdict=feedback pr=201 ts=[0-9T:Z-]+ result=exit rc=0" "$1"' _ "$ledger12"
@@ -1014,8 +1047,8 @@ fake_bin "$dir12b" claude '#!/usr/bin/env bash
 echo "{\"session_id\":\"sess-202\",\"result\":\"ok\"}"
 exit 0'
 run_daemon_once "$dir12b" >/dev/null 2>&1
-check "scenario 12b: unit name derived from a resume verdict + repo slug (pr-loop-driver-scenario12b-resume-issue202, distinct from advance's pr-loop-driver-scenario12b-issue202)" bash -c '
-  grep -qF -- "--unit=pr-loop-driver-scenario12b-resume-issue202" "$1"' _ "$dir12b/systemd-run.args"
+check "scenario 12b: unit name derived from a resume verdict + repo slug (pr-loop-driver-scenario12b--resume-issue202, distinct from advance's pr-loop-driver-scenario12b--issue202)" bash -c '
+  grep -qF -- "--unit=pr-loop-driver-scenario12b--resume-issue202" "$1"' _ "$dir12b/systemd-run.args"
 ledger12b="$dir12b/.claude/state/loop-runs.log"
 check "scenario 12b: ledger records the resume verdict with rc=0 propagated" bash -c '
   grep -Eq "verdict=resume issue=202 ts=[0-9T:Z-]+ result=exit rc=0" "$1"' _ "$ledger12b"
@@ -1024,7 +1057,7 @@ check "scenario 12b: ledger records the resume verdict with rc=0 propagated" bas
 # 13. Startup re-attach (issue #119 pt 3): a driver unit for issue #300 is
 #     ALREADY active (left running by a previous, now-dead daemon) when this
 #     daemon process starts, carrying THIS fixture's own slug
-#     (pr-loop-driver-scenario13-issue300, issue #227). A fake `systemctl`
+#     (pr-loop-driver-scenario13--issue300, issue #227). A fake `systemctl`
 #     stub answers list-units with that one active unit, then is-active as
 #     already finished, then show with ExecMainCode=exited/ExecMainStatus=0.
 #     Assert: NO new driver is spawned (no systemd-run/setsid/timeout/claude
@@ -1040,7 +1073,7 @@ fake_bin "$dir13" systemctl '#!/usr/bin/env bash
 echo "systemctl-args:$*" >> "'"$dir13"'/systemctl.calls"
 case "$*" in
   *list-units*)
-    echo "pr-loop-driver-scenario13-issue300.service loaded active running Driver for issue 300"
+    echo "pr-loop-driver-scenario13--issue300.service loaded active running Driver for issue 300"
     exit 0
     ;;
   *is-active*)
@@ -1381,6 +1414,70 @@ check "scenario 20: claude was NEVER invoked (re-attached, not re-spawned)" [ ! 
 ledger20="$dir20/.claude/state/loop-runs.log"
 check "scenario 20: ledger records the adopted legacy verdict, reattached=true" bash -c '
   grep -Eq "^pid=unknown session=unknown verdict=advance issue=450 ts=[0-9T:Z-]+ result=exit rc=0 pr=451 reattached=true$" "$1"' _ "$ledger20"
+
+# ---------------------------------------------------------------------------
+# 21. Startup re-attach double-hyphen collision guard (issue #227 review,
+#     second pass): this fixture's own basename is "a" (slug "a"), so its own
+#     prefix is "pr-loop-driver-a--". Three ACTIVE units belong to UNRELATED
+#     repos whose slugs EXTEND ours with exactly the literal text a shape
+#     keyword would start with -- "a-rebase" (feedback pr=5),
+#     "a-resume" (advance issue=5), and "a-cifix" (feedback pr=7). Under the
+#     OLD single-hyphen scheme these were byte-identical to OUR OWN
+#     "rebase pr=5"/"resume issue=5"/"ci-fix pr=7" unit names; under the
+#     double-hyphen fix none of them even carries our own "pr-loop-driver-a--"
+#     prefix. A FOURTH active unit, "pr-loop-driver-a--issue9.service", IS
+#     genuinely ours (slug "a", advance issue=9) -- included to prove the fix
+#     doesn't just reject everything, it still correctly re-attaches to our
+#     own driver alongside ignoring the three foreign ones. Assert: none of
+#     the three foreign units are ever waited on/ledgered, our own unit IS,
+#     and the ledger ends up with exactly that one reattach line.
+# ---------------------------------------------------------------------------
+dir21="$(new_fixture a "#!/usr/bin/env bash
+echo 'cadence=IDLE cron=*/15 * * * *'
+echo 'loop-event: action=none'
+exit 0")"
+fake_bin "$dir21" systemctl '#!/usr/bin/env bash
+echo "systemctl-args:$*" >> "'"$dir21"'/systemctl.calls"
+case "$*" in
+  *list-units*)
+    echo "pr-loop-driver-a-rebase--pr5.service loaded active running foreign repo a-rebase feedback pr5"
+    echo "pr-loop-driver-a-resume--issue5.service loaded active running foreign repo a-resume advance issue5"
+    echo "pr-loop-driver-a-cifix--pr7.service loaded active running foreign repo a-cifix feedback pr7"
+    echo "pr-loop-driver-a--issue9.service loaded active running our own advance issue9"
+    exit 0
+    ;;
+  *is-active*)
+    echo "failed"
+    exit 1
+    ;;
+  *"-p ExecMainCode"*)
+    echo "exited"
+    exit 0
+    ;;
+  *"-p ExecMainStatus"*)
+    echo "0"
+    exit 0
+    ;;
+  *) exit 0 ;;
+esac'
+fake_bin "$dir21" claude '#!/usr/bin/env bash
+echo "claude-should-not-run" >> "'"$dir21"'/claude.should-not-run"
+exit 0'
+fake_bot_gh "$dir21" '#!/usr/bin/env bash
+echo "10"
+exit 0'
+out21="$(run_daemon_once "$dir21" 2>&1)"
+check "scenario 21 (double-hyphen collision guard): claude was NEVER invoked (no fresh spawn, only possible reattach)" [ ! -f "$dir21/claude.should-not-run" ]
+check "scenario 21: log explains each foreign unit (a-rebase/a-resume/a-cifix) was left to its own daemon" bash -c '
+  n="$(printf "%s" "$1" | grep -ci "presumably a different repo")"; [ "$n" -ge 3 ]' _ "$out21"
+check "scenario 21: log says our own unit (issue9) was found and waited on" bash -c '
+  printf "%s" "$1" | grep -q "found active driver unit .pr-loop-driver-a--issue9. from a previous daemon (advance issue=9)"' _ "$out21"
+ledger21="$dir21/.claude/state/loop-runs.log"
+check "scenario 21: no ledger line for any foreign driver (no verdict=feedback pr=5, verdict=advance issue=5, or verdict=feedback pr=7 from a foreign repo)" bash -c '
+  ! grep -Eq "verdict=(feedback pr=5|advance issue=5|feedback pr=7) " "$1"' _ "$ledger21"
+check "scenario 21: exactly one ledger line (our own reattach only)" [ "$(wc -l < "$ledger21" 2>/dev/null || echo 0)" -eq 1 ]
+check "scenario 21: ledger records our own reattached verdict, rc=0, pr=10, reattached=true" bash -c '
+  grep -Eq "^pid=unknown session=unknown verdict=advance issue=9 ts=[0-9T:Z-]+ result=exit rc=0 pr=10 reattached=true$" "$1"' _ "$ledger21"
 
 echo ""
 if [ "$fail" -eq 0 ]; then

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # loop-halt.sh — ops helper: stop one driver / all drivers / everything
 # (issue #119). Companion to loop-daemon.sh's transient-systemd-unit driver
-# spawn (`pr-loop-driver-<slug>-issue<N>` / `pr-loop-driver-<slug>-pr<N>`): a
+# spawn (`pr-loop-driver-<slug>--issue<N>` / `pr-loop-driver-<slug>--pr<N>`): a
 # daemon restart no longer stops an in-flight driver (that is the whole point
 # of #119 — its lifetime is decoupled from the daemon's), so an operator needs
 # an explicit, obvious way to stop one/all/everything instead of relying on
@@ -10,10 +10,11 @@
 # REPO SLUG SCOPING (issue #227): two loops (e.g. reCode and reDeploy) can run
 # under ONE Unix user, each with its own daemon but sharing the SAME systemd
 # --user manager. `--drivers`/`--all` below only ever stop THIS repo's own
-# `pr-loop-driver-<slug>-*` units (<slug> = repo_slug(), the same derivation
-# arm-loop.sh uses for the daemon unit name) — a different repo's SLUGGED
-# driver is always left strictly alone. A legacy (pre-#227, unslugged) driver
-# unit is adopted by the SAME one-registered-repo migration rule
+# `pr-loop-driver-<slug>--*` units (<slug> = repo_slug(), the same derivation
+# arm-loop.sh uses for the daemon unit name; the `--` is a DOUBLE hyphen, see
+# driver_unit_remainder_ok's comment below for why) — a different repo's
+# SLUGGED driver is always left strictly alone. A legacy (pre-#227, unslugged)
+# driver unit is adopted by the SAME one-registered-repo migration rule
 # loop-daemon.sh's reattach_orphaned_drivers uses: stopped only when exactly
 # one repo is registered on this user (see count_registered_repos below),
 # otherwise left alone with a log line, since an unslugged unit carries no
@@ -25,11 +26,11 @@
 #
 # Usage:
 #   loop-halt.sh <issueN|prN|unit>       stop ONE driver (THIS repo's slug):
-#     loop-halt.sh issue106                 -> stops pr-loop-driver-<slug>-issue106
-#     loop-halt.sh pr42                     -> stops pr-loop-driver-<slug>-pr42
+#     loop-halt.sh issue106                 -> stops pr-loop-driver-<slug>--issue106
+#     loop-halt.sh pr42                     -> stops pr-loop-driver-<slug>--pr42
 #     loop-halt.sh pr-loop-driver-issue106   -> stops that unit name verbatim
 #   loop-halt.sh --drivers | all-drivers    stop ALL of THIS repo's driver
-#                                            units (pr-loop-driver-<slug>-*,
+#                                            units (pr-loop-driver-<slug>--*,
 #                                            plus legacy unslugged ones when
 #                                            exactly one repo is registered)
 #   loop-halt.sh --all                      stop the daemon unit AND all of
@@ -50,12 +51,12 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 log() { printf '%s loop-halt: %s\n' "$(date -u +%FT%TZ)" "$*" >&2; }
 
 usage() {
-  sed -n '26,37p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '27,38p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 # --- same repo_slug derivation arm-loop.sh uses for the daemon unit name ----
 # (issue #227: ALSO now scopes driver unit matching below, so this repo's
-# loop-halt.sh never touches a different repo's pr-loop-driver-<slug>-* units)
+# loop-halt.sh never touches a different repo's pr-loop-driver-<slug>--* units)
 repo_slug() {
   basename "$root" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9-' '-' | sed -E 's/-+/-/g; s/^-|-$//g'
 }
@@ -107,33 +108,54 @@ is_legacy_driver_unit() {
 }
 
 # --- does $1 (the remainder AFTER stripping our own
-# "pr-loop-driver-<slug>-" prefix) look like one of the six valid driver
+# "pr-loop-driver-<slug>--" prefix) look like one of the six valid driver
 # shapes with a non-empty, all-digit <N>? (issue #232 review finding:
-# prefix-overlap collision) ---------------------------------------------------
+# prefix-overlap collision; issue #227 review, second pass: DOUBLE hyphen
+# slug/shape separator) -------------------------------------------------------
 # Exact-shape mirror of loop-daemon.sh's verdict_from_unit_name parsing --
 # duplicated here (not sourced; loop-halt.sh is a standalone ops CLI) with a
 # cross-reference comment instead, same convention as is_legacy_driver_unit
 # above and count_registered_repos. Keep both in sync by hand if either ever
 # changes.
 #
-# WHY THIS IS LOAD-BEARING: a bare "starts with our own prefix" check (as
-# stop_all_drivers used to do, before this fix) is NOT enough to prove a unit
-# is ours -- one repo's slug can be a literal byte-PREFIX of a totally
-# unrelated repo's slug. E.g. this repo's slug "a" produces our own prefix
-# "pr-loop-driver-a-", which is ALSO a literal prefix of a different repo
-# (slug "a-b")'s own unit "pr-loop-driver-a-b-issue5" -- a naive prefix match
-# would wrongly let this repo's loop-halt.sh stop that OTHER repo's driver.
-# The fix: after stripping our own prefix, require the remainder to be
-# EXACTLY one of the six shape keywords immediately followed by a run of
-# digits and NOTHING else. "a-b"'s remainder under OUR prefix is "b-issue5",
-# which matches no shape keyword at all and is correctly rejected. This is
-# also what proves no collision is possible in general: the ONLY way a
-# foreign repo's unit passes this check is if its entire text after OUR
-# prefix is character-for-character one of our own driver_unit_name outputs,
-# which requires the foreign slug to equal ours exactly -- i.e. it isn't
-# actually a different repo at all. See loop-daemon.sh's
-# verdict_from_unit_name comment for the identical argument spelled out in
-# full on the daemon side of this same fix.
+# WHY THE SEPARATOR IS "--" (DOUBLE hyphen), NOT "-": this is the actual
+# defect this fix addresses, not merely defense-in-depth. With a single
+# hyphen, "pr-loop-driver-<slug>-<shape><N>", the slug/shape boundary is
+# AMBIGUOUS whenever a shape keyword itself contains a hyphen ("rebase-pr",
+# "cifix-pr", "commentfix-pr", "resume-issue") -- this repo's slug "a" running
+# a "rebase pr=5" driver produced "pr-loop-driver-a-rebase-pr5", and a totally
+# unrelated repo slugged "a-rebase" running a plain "feedback pr=5" driver
+# ALSO produced "pr-loop-driver-a-rebase-pr5" -- character-for-character the
+# SAME unit name for two different repos' two different verdicts. No
+# remainder validation can ever disambiguate two identical strings; the
+# single-hyphen separator itself was the bug. The fix: insert a second
+# literal "-" right after <slug>. This is provably unambiguous because
+# repo_slug() below (lowercase, every run of non-[a-z0-9-] squeezed to one
+# "-", then leading/trailing "-" trimmed -- the exact copy of
+# loop-daemon.sh's own $repo_slug derivation) can NEVER itself produce "--"
+# and can NEVER start or end with "-". So the literal "--" immediately after
+# <slug> in "pr-loop-driver-<slug>--" can ONLY be the inserted separator --
+# stripping that exact prefix is therefore unambiguous: whatever remains is
+# exactly the <shape><N> text, never a fragment of some other repo's slug.
+# Under this fix, "a"'s own unit becomes "pr-loop-driver-a--rebase-pr5" and
+# "a-rebase"'s becomes "pr-loop-driver-a-rebase--pr5" -- two different
+# strings, collision gone.
+#
+# WHY THIS FUNCTION IS STILL LOAD-BEARING on top of the double-hyphen fix: a
+# bare "starts with our own prefix" check alone does not prove the remainder
+# is well-formed -- e.g. this repo's slug "a" produces our own prefix
+# "pr-loop-driver-a--", and a foreign unit's remainder after that exact
+# prefix could still be garbage that only partially resembles a shape (a
+# shape keyword followed by non-digit text). The fix: after stripping our own
+# prefix, require the remainder to be EXACTLY one of the six shape keywords
+# immediately followed by a run of digits and NOTHING else. This is also what
+# proves no collision is possible in general: the ONLY way a foreign repo's
+# unit passes this check is if its entire text after OUR prefix is
+# character-for-character one of our own driver_unit_name outputs, which
+# (given the double-hyphen boundary proof above) requires the foreign slug to
+# equal ours exactly -- i.e. it isn't actually a different repo at all. See
+# loop-daemon.sh's verdict_from_unit_name comment for the identical argument
+# spelled out in full on the daemon side of this same fix.
 driver_unit_remainder_ok() {
   local rest="$1" n
   case "$rest" in
@@ -162,21 +184,22 @@ stop_unit() {
 }
 
 # --- stop every driver unit belonging to THIS repo's slug (issue #227;
-# issue #232 review finding: prefix-overlap collision) ----------------------
+# issue #232 review finding: prefix-overlap collision; issue #227 review,
+# second pass: DOUBLE hyphen slug/shape separator) --------------------------
 # Lists pr-loop-driver-* ACROSS THE WHOLE Unix user (same as
 # loop-daemon.sh's list_active_driver_units), then per-unit: stop it if it
-# carries OUR slug AND the remainder after that prefix strictly parses as one
-# of the six valid driver shapes (driver_unit_remainder_ok above -- a bare
-# prefix match is NOT enough, see that function's own comment: slug "a"'s
-# prefix "pr-loop-driver-a-" is also a literal prefix of an unrelated repo
-# slugged "a-b"'s own units, so this validates the FULL remainder before
-# stopping anything); otherwise it's either a different repo's slugged unit
-# (ALWAYS left alone) or a legacy unslugged unit (stopped only when exactly
-# one repo is registered on this user -- same migration rule
-# reattach_orphaned_drivers uses) or neither (left alone, logged).
+# carries OUR slug (via the double-hyphen "pr-loop-driver-<slug>--" prefix --
+# see driver_unit_remainder_ok's comment above for why "--", not "-", is what
+# actually makes this prefix unambiguous) AND the remainder after that prefix
+# strictly parses as one of the six valid driver shapes
+# (driver_unit_remainder_ok above -- kept as defense-in-depth for the text
+# AFTER the now-unambiguous boundary); otherwise it's either a different
+# repo's slugged unit (ALWAYS left alone) or a legacy unslugged unit (stopped
+# only when exactly one repo is registered on this user -- same migration
+# rule reattach_orphaned_drivers uses) or neither (left alone, logged).
 stop_all_drivers() {
   local slug; slug="$(repo_slug)"
-  local our_prefix="pr-loop-driver-$slug-"
+  local our_prefix="pr-loop-driver-$slug--"
   local units
   units="$(systemctl --user list-units --no-legend --plain --state=active,activating \
     'pr-loop-driver-*' 2>/dev/null | awk '{print $1}')"
@@ -195,7 +218,7 @@ stop_all_drivers() {
         if driver_unit_remainder_ok "$rest"; then
           stop_unit "$u"
         else
-          log "unit '$u' carries this repo's own slug prefix ($our_prefix) but its remainder does not match the <issueN|resume-issueN|prN|cifix-prN|commentfix-prN|rebase-prN> shape -- leaving it alone (likely an unrelated repo whose slug happens to extend ours, e.g. '$slug' vs a foreign '$slug-...')"
+          log "unit '$u' carries this repo's own slug prefix ($our_prefix) but its remainder does not match the <issueN|resume-issueN|prN|cifix-prN|commentfix-prN|rebase-prN> shape -- leaving it alone (its full post-prefix text is not character-for-character one of our own shapes, so it cannot actually be ours)"
         fi
         ;;
       pr-loop-driver-*)
@@ -249,14 +272,14 @@ case "$1" in
     case "$n" in
       *[!0-9]*|'') log "invalid argument '$1' — expected issue<N>"; usage; exit 2 ;;
     esac
-    stop_unit "pr-loop-driver-$(repo_slug)-issue$n"
+    stop_unit "pr-loop-driver-$(repo_slug)--issue$n"
     ;;
   pr*)
     n="${1#pr}"
     case "$n" in
       *[!0-9]*|'') log "invalid argument '$1' — expected pr<N>"; usage; exit 2 ;;
     esac
-    stop_unit "pr-loop-driver-$(repo_slug)-pr$n"
+    stop_unit "pr-loop-driver-$(repo_slug)--pr$n"
     ;;
   *)
     log "unrecognized argument '$1' — expected issue<N>, pr<N>, a pr-loop-driver-* unit name, --drivers, or --all"
