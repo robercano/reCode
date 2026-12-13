@@ -35,6 +35,7 @@ do_build() {
   ' || rc=1
   [ "$rc" -eq 0 ] && echo "build: JSON configs valid + adapters well-shaped"
   do_hooks_parity || rc=1
+  do_template_hooks_no_duplicates || rc=1
   do_packaging_exclusion || rc=1
   return "$rc"
 }
@@ -64,16 +65,27 @@ do_packaging_exclusion() {
   return 0
 }
 
-# do_hooks_parity (issue #140) — the repo-local .claude/settings.json (self-
-# hosted sessions, $CLAUDE_PROJECT_DIR paths) and the shipped
-# .claude/hooks/hooks.json (consumers, ${CLAUDE_PLUGIN_ROOT} paths) hand-
-# duplicate the same hook set under two different path prefixes. Nothing
-# checked they stayed in sync, which is how a hook ended up reCode-only for
-# weeks (empty cockpit workers panel in every consumer). This normalizes
-# both files' `.hooks` into (event, matcher, command) triples — stripping the
-# environment-specific path prefix so the two forms collapse to the same
-# value — and fails on any divergence that isn't explicitly allowlisted as
-# deliberately self-only.
+# do_hooks_parity (issue #140) — the repo-local .claude/settings.json (THIS
+# repo's own self-hosted sessions, $CLAUDE_PROJECT_DIR paths) and the shipped
+# .claude/hooks/hooks.json (what every consumer gets, ${CLAUDE_PLUGIN_ROOT}
+# paths) hand-duplicate the same hook set under two different path prefixes.
+# Nothing checked they stayed in sync, which is how a hook ended up
+# reCode-only for weeks (empty cockpit workers panel in every consumer). This
+# normalizes both files' `.hooks` into (event, matcher, command) triples —
+# stripping the environment-specific path prefix so the two forms collapse to
+# the same value — and fails on any divergence that isn't explicitly
+# allowlisted as deliberately self-only.
+#
+# Scope caveat (issue #224 review): this check ONLY ever compares those two
+# files. It does NOT look at .claude/skills/setup/templates/settings.json —
+# the actual file a fresh consumer repo gets scaffolded as ITS
+# .claude/settings.json — so a hook duplicated there against hooks.json
+# passed this check undetected for months (the double-run regression issue
+# #224 fixed). The ALLOWLIST below is scoped the same way: "self-only" here
+# means "present in THIS repo's own settings.json, deliberately absent from
+# hooks.json" — it says nothing about whether that same entry does or should
+# appear in the consumer-facing template, which is a separate question
+# answered by do_template_hooks_no_duplicates below.
 #
 # File paths are overridable via HOOKS_SETTINGS_FILE / HOOKS_PLUGIN_FILE so
 # tests can point this at hermetic temp-dir fixtures instead of the real repo
@@ -91,8 +103,16 @@ do_hooks_parity() {
     const settingsFile = process.argv[1];
     const pluginFile = process.argv[2];
 
-    // Deliberate self-only hooks: present in settings.json (self-hosted repo)
-    // but intentionally absent from hooks.json (shipped to consumers).
+    // Deliberate self-only hooks: present in THIS repo'"'"'s own settings.json
+    // (self-hosted sessions only) but intentionally absent from hooks.json
+    // (what ships to every consumer). This allowlist says nothing about the
+    // consumer-facing setup template (.claude/skills/setup/templates/
+    // settings.json) — that file is checked separately, against the same
+    // hooks.json, by do_template_hooks_no_duplicates below, and today it
+    // carries no hooks at all (issue #224 dropped its whole `hooks` block,
+    // including a log-worker-tool.sh entry that — before #224 — contradicted
+    // this very allowlist'"'"'s "must never be added to hooks.json" reasoning by
+    // shipping to consumers via the template instead).
     // Key format: "event|matcher|normalizedCommand".
     const ALLOWLIST = new Set([
       // log-worker-tool.sh mirrors a worker session'"'"'s tool calls into the
@@ -100,7 +120,8 @@ do_hooks_parity() {
       // worker session to mirror — only exists in reCode'"'"'s own
       // self-hosted orchestration loop; consumer projects have no cockpit
       // worker-session view to feed, so this hook is deliberately
-      // self-only and must never be added to hooks.json.
+      // self-only and must never be added to hooks.json (nor, per #224, to
+      // the consumer-facing setup template).
       "PostToolUse|Bash|Edit|Write|bash scripts/log-worker-tool.sh",
     ]);
 
@@ -172,6 +193,99 @@ do_hooks_parity() {
   ' "$settings_file" "$plugin_file" || rc=1
 
   [ "$rc" -eq 0 ] && echo "build: hooks parity OK — settings.json and hooks.json hook triples match (mod allowlist)"
+  return "$rc"
+}
+
+# do_template_hooks_no_duplicates (issue #224) — the CONSUMER-FACING setup
+# template .claude/skills/setup/templates/settings.json (what scaffold.sh
+# writes as a fresh consumer's .claude/settings.json) used to hand-duplicate
+# the SAME hook triples as .claude/hooks/hooks.json (shipped to every
+# consumer whenever the plugin is enabled). Since the plugin must stay
+# enabled for everyday sessions anyway (issue #134), both fired on every
+# turn — every consumer gate ran twice, including a real race between two
+# concurrent builds writing the same output tree (the reDeploy repro that
+# opened #224).
+#
+# do_hooks_parity above never catches this: it only ever compares THIS
+# repo's own self-hosted .claude/settings.json against hooks.json, never the
+# template a consumer actually receives — that's exactly the blind spot
+# issue #224 found. This check closes it structurally so the regression
+# can't silently come back: it reuses the same normalize-and-diff approach
+# (strip the environment-specific path prefix from each hook's command so
+# "${CLAUDE_PLUGIN_ROOT:-$CLAUDE_PROJECT_DIR/.claude}/scripts/gate.sh lint"
+# and "${CLAUDE_PLUGIN_ROOT}/scripts/gate.sh lint" collapse to the same
+# value) and fails the build if ANY (event, matcher, command) triple in the
+# template also exists in hooks.json. The template carrying no hooks at all
+# (today's state, post-#224) or a hypothetical template-only hook that does
+# NOT duplicate hooks.json both pass; only overlap fails.
+#
+# File paths are overridable via TEMPLATE_SETTINGS_FILE / HOOKS_PLUGIN_FILE
+# (the latter is the same seam do_hooks_parity uses) so tests can point this
+# at hermetic temp-dir fixtures instead of the real repo files.
+do_template_hooks_no_duplicates() {
+  local rc=0
+  local template_file="${TEMPLATE_SETTINGS_FILE:-.claude/skills/setup/templates/settings.json}"
+  local plugin_file="${HOOKS_PLUGIN_FILE:-.claude/hooks/hooks.json}"
+
+  if [ ! -f "$template_file" ]; then echo "build: template-hooks-no-duplicates — missing $template_file"; return 1; fi
+  if [ ! -f "$plugin_file" ]; then echo "build: template-hooks-no-duplicates — missing $plugin_file"; return 1; fi
+
+  node -e '
+    const fs = require("fs");
+    const templateFile = process.argv[1];
+    const pluginFile = process.argv[2];
+
+    // Same normalization do_hooks_parity uses, extended to also collapse the
+    // template'"'"'s own `${CLAUDE_PLUGIN_ROOT:-$CLAUDE_PROJECT_DIR/.claude}/`
+    // fallback form (which neither settings.json nor hooks.json use) down to
+    // the same plugin-root-relative value.
+    function normalizeCommand(cmd) {
+      return cmd
+        .replace(/"\$\{CLAUDE_PLUGIN_ROOT:-\$CLAUDE_PROJECT_DIR\/\.claude\}\//g, "")
+        .replace(/\$\{CLAUDE_PLUGIN_ROOT:-\$CLAUDE_PROJECT_DIR\/\.claude\}\//g, "")
+        .replace(/"\$CLAUDE_PROJECT_DIR\/\.claude\//g, "")
+        .replace(/\$CLAUDE_PROJECT_DIR\/\.claude\//g, "")
+        .replace(/\$\{CLAUDE_PLUGIN_ROOT\}\//g, "")
+        .replace(/"/g, "")
+        .trim()
+        .replace(/\s+/g, " ");
+    }
+
+    function triples(file) {
+      const data = JSON.parse(fs.readFileSync(file, "utf8"));
+      const hooksObj = data.hooks || {};
+      const out = [];
+      for (const [event, entries] of Object.entries(hooksObj)) {
+        for (const entry of entries || []) {
+          const matcher = entry.matcher || "";
+          for (const h of entry.hooks || []) {
+            const cmd = normalizeCommand(h.command || "");
+            out.push({ event, matcher, cmd, key: `${event}|${matcher}|${cmd}` });
+          }
+        }
+      }
+      return out;
+    }
+
+    const templateTriples = triples(templateFile);
+    const pluginKeys = new Set(triples(pluginFile).map((t) => t.key));
+
+    let failed = false;
+    for (const t of templateTriples) {
+      if (pluginKeys.has(t.key)) {
+        console.error(
+          `build: template-hooks-no-duplicates — event="${t.event}" matcher="${t.matcher}" cmd="${t.cmd}" ` +
+          `is present in both ${templateFile} and ${pluginFile} — every consumer scaffolded from this template ` +
+          `would double-run it (issue #224)`
+        );
+        failed = true;
+      }
+    }
+
+    if (failed) process.exit(1);
+  ' "$template_file" "$plugin_file" || rc=1
+
+  [ "$rc" -eq 0 ] && echo "build: template-hooks-no-duplicates OK — setup template carries no hook duplicating hooks.json"
   return "$rc"
 }
 

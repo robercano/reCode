@@ -17,10 +17,10 @@ on top of the interview below.
 #128's vendoring model): `agents/`, `commands/`, `hooks/`, `scripts/`, `skills/` are read straight from the
 plugin cache (`${CLAUDE_PLUGIN_ROOT}`), never copied into the consumer's local `.claude/`. **The `orchestrator`
 plugin must stay enabled for everyday sessions**, not just to run `/orchestrator:setup`/`/orchestrator:sync` —
-its own `hooks/hooks.json` (and, if wired, this repo's own `.claude/settings.json` `hooks` block, see step 4)
-only resolve while it's loaded. This also creates a `.claude/settings.json` from a template (step 4) that
-wires the same hooks locally via the same `${CLAUDE_PLUGIN_ROOT}` resolution, with a local-`.claude/` fallback
-for the self-hosting case.
+its own `hooks/hooks.json` only resolves while it's loaded. The `.claude/settings.json` this skill creates
+from a template (step 4) deliberately carries NO `hooks` block of its own (issue #224) — it relies solely on
+the plugin's `hooks/hooks.json` for runtime hook wiring, rather than duplicating the same hooks under a
+second path prefix and double-running every gate.
 
 Be conversational but efficient. Use the `AskUserQuestion` tool for discrete choices; ask for free-text
 (names, paths, shell commands) in plain prose. **Never invent values** — if you don't know a command or path,
@@ -101,20 +101,27 @@ idempotently:
   the same way as `feature-fanout.js` (own `@orchestrator-managed <name> vN` marker, re-stamped on upgrade).
   These carry `__WORKDIR__`/`__REPO_SLUG__`/etc. placeholders that `arm-loop.sh` substitutes at ARM time, not
   at scaffold time — scaffolding them here does NOT install or start anything. See step 9 below for arming.
-- **`.claude/settings.json`** — **user-owned, created only if absent.** Wires the runtime hooks
-  (`PostToolUse` lint + log-worker-tool, `Stop` test_affected, `PreToolUse` guard-git-add) to
-  `${CLAUDE_PLUGIN_ROOT:-$CLAUDE_PROJECT_DIR/.claude}/scripts/...` (issue #134 — this plugin no longer vendors
-  `agents/commands/hooks/scripts/skills` locally, so the fallback resolves to the plugin cache whenever the
-  plugin is enabled, and only degrades to the local `.claude/` copy for the self-hosting case), plus baseline
-  `permissions`/`sandbox`. Deliberately carries no `enabledPlugins`/`extraKnownMarketplaces` — keep those only
-  in a settings.json you maintain yourself while installing/updating the plugin (e.g. the block from Step 1 of
-  `docs/GETTING_STARTED.md`). **Double-hook caveat (issue #129):** the plugin's `hooks/hooks.json` and this
-  file's `hooks` block fire the SAME hooks — since the plugin must now stay enabled for this file's hooks to
-  resolve at all, both fire on every turn (double gate execution; harmless but wasteful, notably the `Stop`
-  `test_affected` check). Tell the user they can drop this file's `hooks` block and rely solely on the
-  plugin's `hooks/hooks.json` if that matters to them. **If you already have a `settings.json`** (likely,
-  since you needed `enabledPlugins` to install the plugin in the first place), scaffold.sh reports it "kept"
-  and leaves it completely untouched — merge the four hooks above and the `permissions`/`sandbox` blocks from
+- **`.claude/settings.json`** — **user-owned, created only if absent.** Deliberately carries NO `hooks` block
+  (issue #224) — every runtime hook (`PreToolUse` guard-git-add, `PostToolUse` lint, `Stop`/`SubagentStop`
+  test_affected) is registered once, by the plugin's own `hooks/hooks.json`, which resolves via
+  `${CLAUDE_PLUGIN_ROOT}` whenever the plugin is enabled (issue #134 — this plugin no longer vendors
+  `agents/commands/hooks/scripts/skills` locally, so the plugin must stay enabled for everyday sessions for
+  those hooks to resolve at all). This template just carries baseline `permissions`/`sandbox`. Deliberately
+  carries no `enabledPlugins`/`extraKnownMarketplaces` either — keep those only in a settings.json you
+  maintain yourself while installing/updating the plugin (e.g. the block from Step 1 of
+  `docs/GETTING_STARTED.md`). **History (issue #224):** an earlier version of this template duplicated the
+  SAME three hooks under a `${CLAUDE_PLUGIN_ROOT:-$CLAUDE_PROJECT_DIR/.claude}/...` fallback, plus a
+  template-only `log-worker-tool.sh` entry. Since the plugin must stay enabled anyway (issue #129), both this
+  file's hooks and the plugin's fired on every turn — double gate execution, including a real race between
+  two concurrent builds writing the same output tree (the reDeploy repro that opened #224). Dropping the
+  whole block fixed it; `log-worker-tool.sh` went with it since it's reCode-self-only (consumers have no
+  cockpit worker-session view to feed) and had no business being consumer-facing either. If a consumer needs
+  a hook ONLY while the plugin is disabled (the self-hosting case), add it explicitly here rather than
+  re-duplicating the plugin's set. **If you already have a `settings.json`** (likely, since you needed
+  `enabledPlugins` to install the plugin in the first place), scaffold.sh reports it "kept" and leaves it
+  completely untouched — if it carries a `hooks` block duplicating the plugin's `hooks/hooks.json`, merging
+  per the above means removing it, not merging it in; `/orchestrator:sync` flags that case as removable (see
+  `.claude/skills/sync/SKILL.md`). Otherwise, merge the `permissions`/`sandbox` blocks from
   `.claude/skills/setup/templates/settings.json` into your existing file by hand.
 - `.github/workflows/gates.yml` + `.github/actions/setup/action.yml` — the CI gate. Created if absent, left
   untouched if present.
@@ -129,7 +136,9 @@ Conventions / Merge policy mirroring `gates.json` / Don'ts) — propose both fil
 before writing. Beyond that, **you (the interview) should not hand-edit `.claude/settings.json`** —
 `scaffold.sh` already handled it mechanically (created-if-absent); only the adapter and `CLAUDE.md` need YOUR
 project-specific answers written in. If scaffold.sh reported settings.json "kept" because one already existed,
-tell the user to merge the runtime hooks in by hand (see above) — don't do it for them silently.
+tell the user to merge the `permissions`/`sandbox` blocks in by hand (see above) — and if their existing file
+carries a `hooks` block duplicating the plugin's `hooks/hooks.json`, tell them it's removable (run
+`/orchestrator:sync` to have that flagged explicitly) — don't do either silently.
 
 ## 5. Gitignore verification
 `scaffold.sh` already appended the required entries in step 4. Spot-check with `git check-ignore <path>` for
@@ -254,10 +263,10 @@ points in one line each: **label an issue `module:*` to queue it; approve the bo
 with an ordered checklist of everything only the human can complete, e.g.:
 - add `GH_BOT_TOKEN` to `.env` / add the bot as a write collaborator (if step 7 flagged it),
 - **keep the `orchestrator` plugin enabled** (issue #134 — this repo no longer vendors the runtime harness
-  locally, so agents/commands/hooks/scripts/skills only resolve while the plugin is loaded). If you'd rather
-  avoid the double-hook-execution caveat above (issue #129), drop the `hooks` block from `.claude/settings.json`
-  instead of disabling the plugin — disabling the plugin breaks everyday sessions now, not just
-  `/orchestrator:setup`/`/orchestrator:sync`.
+  locally, so agents/commands/hooks/scripts/skills, including every runtime hook, only resolve while the
+  plugin is loaded). `.claude/settings.json` deliberately carries no `hooks` block of its own (issue #224 —
+  it used to duplicate the plugin's hooks and both fired every turn); don't re-add one that duplicates
+  `hooks/hooks.json` — `/orchestrator:sync` flags that case if it ever reappears.
 - set branch protection / required status checks (if wanted),
 - OS-level isolation from `docs/HARDENING.md` Step 2 (sudo / VM / WSL interop) if hardening,
 - if the daemon path was chosen: run `bash .claude/scripts/arm-loop.sh` in a real terminal outside Claude

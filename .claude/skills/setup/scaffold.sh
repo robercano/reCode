@@ -112,16 +112,21 @@ done
 
 # --- 2b. consumer settings.json: user-owned from birth, create only if absent -------
 # Unlike gates.json/CLAUDE.md (also user-owned), this template must NEVER be silently
-# considered "just another user-owned file" without comment: it carries the runtime hook
-# wiring (PostToolUse lint + log-worker-tool, Stop test_affected, PreToolUse guard-git-add),
-# pointed at `${CLAUDE_PLUGIN_ROOT:-$CLAUDE_PROJECT_DIR/.claude}/scripts/...` (issue #134 —
-# this repo no longer vendors `agents/commands/hooks/scripts/skills` into consumer repos, so
-# the plugin must stay ENABLED for both its own `hooks/hooks.json` and this file's hooks to
-# resolve; the `${CLAUDE_PLUGIN_ROOT:-...}` fallback only degrades to the local `.claude/`
-# copy for the self-hosting case, where there is no distinct plugin install). If the consumer
-# already has a settings.json (likely — it may carry their own enabledPlugins/
-# extraKnownMarketplaces while installing/updating), scaffold.sh leaves it completely
-# untouched; SKILL.md instructs merging the runtime hooks in by hand in that case.
+# considered "just another user-owned file" without comment: it deliberately carries NO
+# `hooks` block (issue #224) — every runtime hook (PostToolUse lint, Stop/SubagentStop
+# test_affected, PreToolUse guard-git-add) is registered once, by the plugin's own
+# `hooks/hooks.json`, which resolves via `${CLAUDE_PLUGIN_ROOT}` whenever the plugin is
+# enabled (issue #134 — this repo no longer vendors `agents/commands/hooks/scripts/skills`
+# into consumer repos, so the plugin must stay ENABLED for everyday sessions for those hooks
+# to resolve at all). An earlier version of this template duplicated the same hooks (plus a
+# template-only log-worker-tool.sh) under a `${CLAUDE_PLUGIN_ROOT:-$CLAUDE_PROJECT_DIR/.claude}
+# /scripts/...` fallback, which meant both this file's hooks and the plugin's fired on every
+# turn once the plugin had to stay enabled anyway — double gate execution (issue #129),
+# fixed by dropping the whole block (issue #224). If the consumer already has a settings.json
+# (likely — it may carry their own enabledPlugins/extraKnownMarketplaces while
+# installing/updating), scaffold.sh leaves it completely untouched; SKILL.md instructs
+# removing any `hooks` block that duplicates `hooks/hooks.json` in that case (and
+# `/orchestrator:sync` flags it if one is found).
 copy_if_absent "$templates_dir/settings.json" "$target_root/.claude/settings.json" "consumer runtime settings (.claude/settings.json)"
 
 # --- 3. CI templates: create only if absent ----------------------------------------

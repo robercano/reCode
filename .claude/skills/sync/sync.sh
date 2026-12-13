@@ -17,6 +17,12 @@
 # command; the live step is documented in SKILL.md and executed by the agent via
 # bot-gh.sh, never inline in this script.
 #
+# Issue #224 adds a fifth such check, check_duplicate_hooks: a consumer's own
+# .claude/settings.json (user-owned — sync never writes it) may still carry a `hooks`
+# block left over from an older setup template that duplicated the plugin's own
+# hooks.json, causing every gate to double-run. Same philosophy: detect and report a
+# removable duplicate, never delete it.
+#
 # Usage:
 #   sync.sh [target-repo-root]
 #
@@ -407,6 +413,174 @@ check_observability_plumbing() {
   done
 }
 
+# --- duplicate-hooks detection (issue #224, "sync v2" follow-up) ---------------------
+# Before issue #224, the setup template (.claude/skills/setup/templates/settings.json,
+# scaffolded as a consumer's OWN .claude/settings.json) hand-duplicated the same hook
+# triples as the plugin's own .claude/hooks/hooks.json. Since the plugin must stay
+# enabled for everyday sessions anyway (issue #134), both fired on every turn — every
+# gate ran twice per turn in every onboarded repo (reDeploy's "Ran 2 stop hooks" repro).
+# #224 fixed this by dropping the template's whole `hooks` block going forward, but a
+# consumer who scaffolded from an OLDER template (or hand-wired hooks before the fix
+# landed) still has that duplication sitting in THEIR .claude/settings.json today, and
+# nothing tells them. This DETECTS (never deletes — same report-only philosophy as
+# detect_stale_vendor_copies above) any hook in the target's own .claude/settings.json
+# whose normalized (event, matcher, command) triple also exists in the plugin's own
+# hooks.json, and flags it removable.
+#
+# Reuses the same path-prefix-insensitive normalization self/checks.sh's
+# do_hooks_parity/do_template_hooks_no_duplicates use, so
+# "bash \"$CLAUDE_PROJECT_DIR/.claude/scripts/gate.sh\" lint",
+# "bash \"${CLAUDE_PLUGIN_ROOT:-$CLAUDE_PROJECT_DIR/.claude}/scripts/gate.sh\" lint", and
+# "bash ${CLAUDE_PLUGIN_ROOT}/scripts/gate.sh lint" all collapse to the same value.
+#
+# Also flags a second, narrower leftover (issue #224 review round): a `log-worker-tool.sh`
+# PostToolUse entry from an even OLDER setup template. That hook mirrors a worker
+# session's tool calls into reCode's own cockpit workers panel — it is deliberately
+# reCode-self-hosting-only (see the ALLOWLIST in self/checks.sh's do_hooks_parity) and was
+# NEVER shipped in the plugin's hooks.json, so the dupes-against-hooks.json check above
+# can never catch it; a consumer who scaffolded from that older template still has it
+# sitting in their settings.json, doing nothing useful (there is no cockpit to feed) but
+# costing a PostToolUse round-trip on every Bash/Edit/Write. Detected by command substring
+# rather than full-triple match since this entry never had a hooks.json counterpart to
+# match against. Same report-only philosophy; same self-hosting short-circuit above
+# already skips both checks for this repo's own settings.json, where the entry is correct.
+#
+# Robustness (issue #224 review round): a target's settings.json is USER-OWNED — sync
+# must never let a merely-unusual-but-valid-JSON shape (e.g. a `hooks` block whose value
+# isn't the array shape this check expects) crash node and, under `set -euo pipefail`,
+# abort the rest of sync's report (the user-owned-files section after this never runs).
+# triples() defensively checks every shape it walks and returns null — never throws — on
+# anything unexpected; the node invocation itself is additionally treated as non-fatal
+# (any surviving crash degrades to a "skipping" notice, not a script-wide abort).
+check_duplicate_hooks() {
+  local settings_file="$target_root/.claude/settings.json"
+  local plugin_hooks="$plugin_root/hooks/hooks.json"
+
+  if [ "$self_hosting" -eq 1 ]; then
+    # Self-hosting: THIS repo's own .claude/settings.json is REQUIRED to carry the same
+    # hooks as its own .claude/hooks/hooks.json (do_hooks_parity in self/checks.sh
+    # enforces exactly that equality, mod the log-worker-tool.sh allowlist) — unlike a
+    # consumer, there's no separate installed plugin here for hooks.json to be served
+    # by, so settings.json's hooks are what actually fire. Comparing the two here would
+    # misreport every one of them as "removable", which is wrong for this repo. Quiet,
+    # same philosophy as detect_stale_vendor_copies / check_missing_labels.
+    echo "  hooks: self-hosting — settings.json is expected to match hooks.json here (see self/checks.sh's do_hooks_parity); skipping the duplicate-hooks advisory"
+    return 0
+  fi
+
+  if [ ! -f "$settings_file" ]; then
+    echo "  hooks: .claude/settings.json — not found; nothing to check for duplicate hooks"
+    return 0
+  fi
+  if [ ! -f "$plugin_hooks" ]; then
+    echo "  hooks: $plugin_hooks — not found; plugin install looks unusual, skipping duplicate-hooks check"
+    return 0
+  fi
+
+  if ! node -e '
+    const fs = require("fs");
+    const settingsFile = process.argv[1];
+    const pluginFile = process.argv[2];
+
+    function normalizeCommand(cmd) {
+      return String(cmd)
+        .replace(/"\$\{CLAUDE_PLUGIN_ROOT:-\$CLAUDE_PROJECT_DIR\/\.claude\}\//g, "")
+        .replace(/\$\{CLAUDE_PLUGIN_ROOT:-\$CLAUDE_PROJECT_DIR\/\.claude\}\//g, "")
+        .replace(/"\$CLAUDE_PROJECT_DIR\/\.claude\//g, "")
+        .replace(/\$CLAUDE_PROJECT_DIR\/\.claude\//g, "")
+        .replace(/\$\{CLAUDE_PLUGIN_ROOT\}\//g, "")
+        .replace(/"/g, "")
+        .trim()
+        .replace(/\s+/g, " ");
+    }
+
+    // Defensive on every level it walks: a settings.json is USER-OWNED, so this must
+    // degrade to null (never throw) on any shape that isn'"'"'t exactly what a well-formed
+    // hooks block looks like — e.g. {"hooks":{"Stop":{"hooks":[]}}} (entries is an object,
+    // not an array of entries) or a top-level JSON `null`/array/string.
+    function triples(file) {
+      let data;
+      try {
+        data = JSON.parse(fs.readFileSync(file, "utf8"));
+      } catch (e) {
+        return null;
+      }
+      if (!data || typeof data !== "object" || Array.isArray(data)) {
+        return null;
+      }
+      const hooksObj =
+        data.hooks && typeof data.hooks === "object" && !Array.isArray(data.hooks)
+          ? data.hooks
+          : {};
+      const out = [];
+      for (const [event, entries] of Object.entries(hooksObj)) {
+        if (!Array.isArray(entries)) continue;
+        for (const entry of entries) {
+          if (!entry || typeof entry !== "object") continue;
+          const matcher = entry.matcher || "";
+          const entryHooks = Array.isArray(entry.hooks) ? entry.hooks : [];
+          for (const h of entryHooks) {
+            if (!h || typeof h !== "object") continue;
+            const cmd = normalizeCommand(h.command || "");
+            out.push({ event, matcher, cmd, key: `${event}|${matcher}|${cmd}` });
+          }
+        }
+      }
+      return out;
+    }
+
+    const settingsTriples = triples(settingsFile);
+    if (settingsTriples === null) {
+      console.log(
+        "  hooks: .claude/settings.json — could not parse as JSON, or has an unexpected shape; skipping duplicate-hooks check"
+      );
+      process.exit(0);
+    }
+    const pluginTriples = triples(pluginFile);
+    if (pluginTriples === null) {
+      console.log(
+        "  hooks: " + pluginFile + " — could not parse as JSON, or has an unexpected shape; skipping duplicate-hooks check"
+      );
+      process.exit(0);
+    }
+    const pluginKeys = new Set(pluginTriples.map((t) => t.key));
+
+    const dupes = settingsTriples.filter((t) => pluginKeys.has(t.key));
+    // Issue #224 review: a log-worker-tool.sh entry is reCode-self-hosting-only and was
+    // never shipped in hooks.json, so it can never show up as a `dupes` hit above — flag
+    // it separately, by command substring, as its own removable leftover.
+    const legacyWorkerTool = settingsTriples.filter(
+      (t) => !pluginKeys.has(t.key) && t.cmd.includes("log-worker-tool.sh")
+    );
+
+    if (dupes.length === 0 && legacyWorkerTool.length === 0) {
+      console.log("  hooks: .claude/settings.json — no hooks duplicate the plugin'"'"'s hooks.json (issue #224)");
+      process.exit(0);
+    }
+    for (const t of dupes) {
+      console.log(
+        `  hooks: removable — event="${t.event}" matcher="${t.matcher}" cmd="${t.cmd}" in .claude/settings.json ` +
+        `duplicates the plugin'"'"'s hooks.json (issue #224) — every turn double-runs it; safe to delete from ` +
+        `.claude/settings.json (sync will not delete it for you)`
+      );
+    }
+    for (const t of legacyWorkerTool) {
+      console.log(
+        `  hooks: removable — event="${t.event}" matcher="${t.matcher}" cmd="${t.cmd}" in .claude/settings.json ` +
+        `is a reCode self-hosting-only cockpit hook left over from an old setup template (issue #224) — this is ` +
+        `not a self-hosted reCode checkout, so there is no cockpit workers panel to feed; safe to delete from ` +
+        `.claude/settings.json (sync will not delete it for you)`
+      );
+    }
+  ' "$settings_file" "$plugin_hooks"; then
+    # The checks above are defensive on purpose, but if something still slips through
+    # (node itself missing, an unanticipated shape, etc.) this advisory must never take
+    # the rest of sync'"'"'s report down with it under `set -euo pipefail` — degrade to a
+    # notice and keep going.
+    echo "  hooks: duplicate-hooks advisory check failed unexpectedly; skipping (non-fatal)"
+  fi
+}
+
 # --- 1. managed files: compare marker version + content, act per the ladder below --
 had_broken_install=0
 
@@ -507,6 +681,8 @@ echo "  --- labels ---"
 check_missing_labels
 echo "  --- observability ---"
 check_observability_plumbing
+echo "  --- hooks ---"
+check_duplicate_hooks
 
 # --- 2. user-owned files: report only, never write ----------------------------------
 for f in "${USER_OWNED_FILES[@]}"; do
