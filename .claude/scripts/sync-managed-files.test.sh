@@ -76,6 +76,13 @@
 #       plugin's hooks.json (e.g. a leftover from an older setup template, or a hand-wired
 #       duplicate) is flagged "removable", never deleted; a clean consumer with no hooks
 #       block reports no duplicates; a missing settings.json is handled without a crash.
+#       Issue #224 review round adds three more sub-cases: a valid-JSON-but-wrong-shape
+#       hooks block (object instead of array) and a literal top-level `null` settings.json
+#       both degrade to a "skipping" notice and let the rest of sync's report still run,
+#       rather than crashing node and aborting the whole script under `set -euo pipefail`;
+#       and a legacy `log-worker-tool.sh` PostToolUse entry (reCode-self-hosting-only,
+#       never shipped in hooks.json so the dupes-against-hooks.json check can't catch it)
+#       is flagged removable on its own, never deleted.
 #
 # Exit 0 on success, non-zero if any assertion fails. Runnable bare:
 #   bash .claude/scripts/sync-managed-files.test.sh
@@ -658,6 +665,71 @@ rc16c=$?
 check "s16c: missing settings.json -> sync still exits 0" test "$rc16c" -eq 0
 check_output "s16c: missing settings.json -> reported, no crash" "$out16c" \
   "hooks: .claude/settings.json — not found"
+
+# 16d. Valid JSON, but the wrong SHAPE for a hooks block (issue #224 review round): the
+# `hooks.Stop` value here is an OBJECT, not an array of entries, so the old
+# `for (const entry of entries || [])` would try to iterate a non-iterable and throw —
+# and under `set -euo pipefail` that TypeError used to abort the whole script before the
+# user-owned section ever printed. triples() now skips any non-array `entries` rather than
+# throwing, so this degrades to "no duplicates found" (the malformed Stop entry contributes
+# no triples, but it also doesn't crash the walk) — assert sync still exits 0, prints no
+# crash/traceback, and still reaches the sections after the hooks check.
+t16d="$work/consumer16d"
+mkdir -p "$t16d/.claude"
+printf '{"hooks":{"Stop":{"hooks":[]}}}' >"$t16d/.claude/settings.json"
+out16d="$(bash "$plugin_v_ok/skills/sync/sync.sh" "$t16d" 2>&1)"
+rc16d=$?
+check "s16d: wrong-shaped hooks block -> sync still exits 0" test "$rc16d" -eq 0
+check_output "s16d: wrong-shaped hooks block -> no duplicates found, no crash" "$out16d" \
+  "hooks: .claude/settings.json — no hooks duplicate the plugin's hooks.json"
+check_no_output "s16d: wrong-shaped hooks block -> no TypeError/stack trace leaked" "$out16d" \
+  "TypeError"
+check_output "s16d: sync still reaches the user-owned section after the hooks check" "$out16d" \
+  "user-owned — skipped by design:"
+
+# 16e. Valid JSON but a literal top-level `null` (not an object at all) — same crash
+# class as 16d (`data.hooks` on `null` throws), covered separately since it fails at a
+# different point in triples() (the initial shape guard, not the per-entry walk).
+t16e="$work/consumer16e"
+mkdir -p "$t16e/.claude"
+printf 'null' >"$t16e/.claude/settings.json"
+out16e="$(bash "$plugin_v_ok/skills/sync/sync.sh" "$t16e" 2>&1)"
+rc16e=$?
+check "s16e: top-level null settings.json -> sync still exits 0" test "$rc16e" -eq 0
+check_output "s16e: top-level null settings.json -> skipping notice, no crash" "$out16e" \
+  "hooks: .claude/settings.json — could not parse as JSON, or has an unexpected shape; skipping duplicate-hooks check"
+check_output "s16e: sync still reaches the user-owned section after the hooks check" "$out16e" \
+  "user-owned — skipped by design:"
+
+# 16f. Legacy log-worker-tool.sh leftover (issue #224 review round): a consumer who
+# scaffolded from an even OLDER template has a PostToolUse log-worker-tool.sh hook sitting
+# in their settings.json. That hook is reCode-self-hosting-only and was NEVER shipped in
+# the plugin's hooks.json, so it can never match the dupes-against-hooks.json check above
+# — it needs its own detection. Flagged removable, never deleted, and only for a non-self-
+# hosting target (scenario 15 already asserts the self-hosting short-circuit quiets this
+# whole advisory, log-worker-tool.sh included).
+t16f="$work/consumer16f"
+mkdir -p "$t16f"
+bash "$scaffold_sh" "$t16f" >/dev/null 2>&1
+node -e '
+  const fs = require("fs");
+  const p = process.argv[1];
+  const data = JSON.parse(fs.readFileSync(p, "utf8"));
+  data.hooks = {
+    PostToolUse: [
+      { matcher: "Bash|Edit|Write", hooks: [{ type: "command", command: "bash scripts/log-worker-tool.sh" }] },
+    ],
+  };
+  fs.writeFileSync(p, JSON.stringify(data, null, 2));
+' "$t16f/.claude/settings.json"
+out16f="$(bash "$plugin_v_ok/skills/sync/sync.sh" "$t16f" 2>&1)"
+rc16f=$?
+check "s16f: legacy log-worker-tool.sh leftover -> sync still exits 0" test "$rc16f" -eq 0
+check_output "s16f: legacy log-worker-tool.sh leftover flagged removable" "$out16f" \
+  'hooks: removable — event="PostToolUse" matcher="Bash|Edit|Write" cmd="bash scripts/log-worker-tool.sh"'
+check_output "s16f: removable message cites issue #224" "$out16f" "issue #224"
+check "s16f: sync never deletes the legacy hook (settings.json still has it)" \
+  node -e "process.exit('hooks' in require(process.argv[1]) ? 0 : 1)" "$t16f/.claude/settings.json"
 
 echo
 if [ "$fail" -ne 0 ]; then
