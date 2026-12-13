@@ -71,6 +71,11 @@
 #       deploy-lag) with no crash and exit 0 — mirrors the self_hosting short-circuit
 #       scenario 9 already asserts for stale-vendor. Pins `GATES_FILE` to its own fixture's
 #       adapter for the same ambient-env-isolation reason as scenario 12.
+#   16. duplicate-hooks detection (issue #224): a consumer's own .claude/settings.json
+#       carrying a `hooks` entry whose normalized command matches one already in the
+#       plugin's hooks.json (e.g. a leftover from an older setup template, or a hand-wired
+#       duplicate) is flagged "removable", never deleted; a clean consumer with no hooks
+#       block reports no duplicates; a missing settings.json is handled without a crash.
 #
 # Exit 0 on success, non-zero if any assertion fails. Runnable bare:
 #   bash .claude/scripts/sync-managed-files.test.sh
@@ -610,6 +615,49 @@ check_no_output "s15: self-hosting prints no module:harness label-create command
 check_output "s15: self-hosting still runs the plain env read" "$out15" "env: .env — not found"
 check_output "s15: self-hosting still runs the plain observability read" "$out15" "observability: .claude/state/"
 check_output "s15: self-hosting still runs the plain deploy-lag read" "$out15" "deploy-lag: .claude/state/loop-runs.log"
+check_output "s15: self-hosting quiets the duplicate-hooks advisory" "$out15" \
+  "hooks: self-hosting — settings.json is expected to match hooks.json here"
+check_no_output "s15: self-hosting prints no 'removable' hooks line" "$out15" "hooks: removable"
+
+# ---------------------------------------------------------------------------
+# Scenario 16: duplicate-hooks detection (issue #224) — a consumer's own
+# .claude/settings.json that still (or again) carries a hooks block matching
+# the plugin's own hooks.json is flagged removable (never deleted); a clean
+# consumer with no hooks block is reported clean; a missing settings.json is
+# handled without a crash.
+# ---------------------------------------------------------------------------
+out16a="$(bash "$plugin_v_ok/skills/sync/sync.sh" "$t1" 2>&1)"
+check_output "s16a: clean consumer (no hooks block) -> no duplicate hooks reported" "$out16a" \
+  "hooks: .claude/settings.json — no hooks duplicate the plugin's hooks.json"
+
+t16b="$work/consumer16b"
+mkdir -p "$t16b"
+bash "$scaffold_sh" "$t16b" >/dev/null 2>&1
+node -e '
+  const fs = require("fs");
+  const p = process.argv[1];
+  const data = JSON.parse(fs.readFileSync(p, "utf8"));
+  data.hooks = {
+    PreToolUse: [
+      { matcher: "Bash", hooks: [{ type: "command", command: "python3 \"${CLAUDE_PLUGIN_ROOT:-$CLAUDE_PROJECT_DIR/.claude}/scripts/guard-git-add.py\"" }] },
+    ],
+  };
+  fs.writeFileSync(p, JSON.stringify(data, null, 2));
+' "$t16b/.claude/settings.json"
+out16b="$(bash "$plugin_v_ok/skills/sync/sync.sh" "$t16b" 2>&1)"
+check_output "s16b: duplicate PreToolUse guard-git-add hook flagged removable" "$out16b" \
+  'hooks: removable — event="PreToolUse" matcher="Bash"'
+check_output "s16b: removable message cites issue #224" "$out16b" "issue #224"
+check "s16b: sync never deletes the duplicate hook (settings.json still has it)" \
+  node -e "process.exit('hooks' in require(process.argv[1]) ? 0 : 1)" "$t16b/.claude/settings.json"
+
+t16c="$work/consumer16c"
+mkdir -p "$t16c/.claude"
+out16c="$(bash "$plugin_v_ok/skills/sync/sync.sh" "$t16c" 2>&1)"
+rc16c=$?
+check "s16c: missing settings.json -> sync still exits 0" test "$rc16c" -eq 0
+check_output "s16c: missing settings.json -> reported, no crash" "$out16c" \
+  "hooks: .claude/settings.json — not found"
 
 echo
 if [ "$fail" -ne 0 ]; then

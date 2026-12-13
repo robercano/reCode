@@ -17,6 +17,12 @@
 # command; the live step is documented in SKILL.md and executed by the agent via
 # bot-gh.sh, never inline in this script.
 #
+# Issue #224 adds a fifth such check, check_duplicate_hooks: a consumer's own
+# .claude/settings.json (user-owned — sync never writes it) may still carry a `hooks`
+# block left over from an older setup template that duplicated the plugin's own
+# hooks.json, causing every gate to double-run. Same philosophy: detect and report a
+# removable duplicate, never delete it.
+#
 # Usage:
 #   sync.sh [target-repo-root]
 #
@@ -407,6 +413,115 @@ check_observability_plumbing() {
   done
 }
 
+# --- duplicate-hooks detection (issue #224, "sync v2" follow-up) ---------------------
+# Before issue #224, the setup template (.claude/skills/setup/templates/settings.json,
+# scaffolded as a consumer's OWN .claude/settings.json) hand-duplicated the same hook
+# triples as the plugin's own .claude/hooks/hooks.json. Since the plugin must stay
+# enabled for everyday sessions anyway (issue #134), both fired on every turn — every
+# gate ran twice per turn in every onboarded repo (reDeploy's "Ran 2 stop hooks" repro).
+# #224 fixed this by dropping the template's whole `hooks` block going forward, but a
+# consumer who scaffolded from an OLDER template (or hand-wired hooks before the fix
+# landed) still has that duplication sitting in THEIR .claude/settings.json today, and
+# nothing tells them. This DETECTS (never deletes — same report-only philosophy as
+# detect_stale_vendor_copies above) any hook in the target's own .claude/settings.json
+# whose normalized (event, matcher, command) triple also exists in the plugin's own
+# hooks.json, and flags it removable.
+#
+# Reuses the same path-prefix-insensitive normalization self/checks.sh's
+# do_hooks_parity/do_template_hooks_no_duplicates use, so
+# "bash \"$CLAUDE_PROJECT_DIR/.claude/scripts/gate.sh\" lint",
+# "bash \"${CLAUDE_PLUGIN_ROOT:-$CLAUDE_PROJECT_DIR/.claude}/scripts/gate.sh\" lint", and
+# "bash ${CLAUDE_PLUGIN_ROOT}/scripts/gate.sh lint" all collapse to the same value.
+check_duplicate_hooks() {
+  local settings_file="$target_root/.claude/settings.json"
+  local plugin_hooks="$plugin_root/hooks/hooks.json"
+
+  if [ "$self_hosting" -eq 1 ]; then
+    # Self-hosting: THIS repo's own .claude/settings.json is REQUIRED to carry the same
+    # hooks as its own .claude/hooks/hooks.json (do_hooks_parity in self/checks.sh
+    # enforces exactly that equality, mod the log-worker-tool.sh allowlist) — unlike a
+    # consumer, there's no separate installed plugin here for hooks.json to be served
+    # by, so settings.json's hooks are what actually fire. Comparing the two here would
+    # misreport every one of them as "removable", which is wrong for this repo. Quiet,
+    # same philosophy as detect_stale_vendor_copies / check_missing_labels.
+    echo "  hooks: self-hosting — settings.json is expected to match hooks.json here (see self/checks.sh's do_hooks_parity); skipping the duplicate-hooks advisory"
+    return 0
+  fi
+
+  if [ ! -f "$settings_file" ]; then
+    echo "  hooks: .claude/settings.json — not found; nothing to check for duplicate hooks"
+    return 0
+  fi
+  if [ ! -f "$plugin_hooks" ]; then
+    echo "  hooks: $plugin_hooks — not found; plugin install looks unusual, skipping duplicate-hooks check"
+    return 0
+  fi
+
+  node -e '
+    const fs = require("fs");
+    const settingsFile = process.argv[1];
+    const pluginFile = process.argv[2];
+
+    function normalizeCommand(cmd) {
+      return cmd
+        .replace(/"\$\{CLAUDE_PLUGIN_ROOT:-\$CLAUDE_PROJECT_DIR\/\.claude\}\//g, "")
+        .replace(/\$\{CLAUDE_PLUGIN_ROOT:-\$CLAUDE_PROJECT_DIR\/\.claude\}\//g, "")
+        .replace(/"\$CLAUDE_PROJECT_DIR\/\.claude\//g, "")
+        .replace(/\$CLAUDE_PROJECT_DIR\/\.claude\//g, "")
+        .replace(/\$\{CLAUDE_PLUGIN_ROOT\}\//g, "")
+        .replace(/"/g, "")
+        .trim()
+        .replace(/\s+/g, " ");
+    }
+
+    function triples(file) {
+      let data;
+      try {
+        data = JSON.parse(fs.readFileSync(file, "utf8"));
+      } catch (e) {
+        return null;
+      }
+      const hooksObj = data.hooks || {};
+      const out = [];
+      for (const [event, entries] of Object.entries(hooksObj)) {
+        for (const entry of entries || []) {
+          const matcher = entry.matcher || "";
+          for (const h of entry.hooks || []) {
+            const cmd = normalizeCommand(h.command || "");
+            out.push({ event, matcher, cmd, key: `${event}|${matcher}|${cmd}` });
+          }
+        }
+      }
+      return out;
+    }
+
+    const settingsTriples = triples(settingsFile);
+    if (settingsTriples === null) {
+      console.log("  hooks: .claude/settings.json — could not parse as JSON; skipping duplicate-hooks check");
+      process.exit(0);
+    }
+    const pluginTriples = triples(pluginFile);
+    if (pluginTriples === null) {
+      console.log("  hooks: " + pluginFile + " — could not parse as JSON; skipping duplicate-hooks check");
+      process.exit(0);
+    }
+    const pluginKeys = new Set(pluginTriples.map((t) => t.key));
+
+    const dupes = settingsTriples.filter((t) => pluginKeys.has(t.key));
+    if (dupes.length === 0) {
+      console.log("  hooks: .claude/settings.json — no hooks duplicate the plugin'"'"'s hooks.json (issue #224)");
+      process.exit(0);
+    }
+    for (const t of dupes) {
+      console.log(
+        `  hooks: removable — event="${t.event}" matcher="${t.matcher}" cmd="${t.cmd}" in .claude/settings.json ` +
+        `duplicates the plugin'"'"'s hooks.json (issue #224) — every turn double-runs it; safe to delete from ` +
+        `.claude/settings.json (sync will not delete it for you)`
+      );
+    }
+  ' "$settings_file" "$plugin_hooks"
+}
+
 # --- 1. managed files: compare marker version + content, act per the ladder below --
 had_broken_install=0
 
@@ -507,6 +622,8 @@ echo "  --- labels ---"
 check_missing_labels
 echo "  --- observability ---"
 check_observability_plumbing
+echo "  --- hooks ---"
+check_duplicate_hooks
 
 # --- 2. user-owned files: report only, never write ----------------------------------
 for f in "${USER_OWNED_FILES[@]}"; do

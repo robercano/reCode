@@ -124,13 +124,25 @@ version-marked managed files, not the "create if absent" ci files.
    - `observability:` — stats `.claude/state/worker-tools.jsonl` and `.claude/state/events.jsonl` and reports
      `absent` (referencing issue #137, the tracked gap — sync does **not** attempt to fix it), `present but
      empty`, or `present, N line(s)` (looks wired up). Detection only.
+   - `hooks:` (issue #224) — compares the consumer's own `.claude/settings.json` against the plugin's
+     `hooks/hooks.json`, normalizing each hook's command path-prefix-insensitively (same approach as
+     `self/checks.sh`'s `do_hooks_parity`/`do_template_hooks_no_duplicates`), and flags any `(event, matcher,
+     command)` triple present in **both** as `removable` — a leftover from an older setup template that used
+     to duplicate the same hooks (fixed going forward by #224) or a hand-wired duplicate, either way causing
+     every gate to double-run on every turn. Report only — it never edits or deletes anything from
+     `.claude/settings.json`. `.claude/settings.json` missing, or either file unparseable, degrades to a
+     plain "nothing to check" / "could not parse" line rather than a crash.
 
    **Self-hosting:** when this plugin's own repo runs sync.sh against itself, `deploy-lag`/`env`/
    `observability` still run as plain informational reads (there's nothing misleading about reporting this
    repo's own state), but the `labels:` section — which *implies* remediation ("go create these") — goes
    quiet with a one-line "already managed by the owner" note instead of repeating advisory commands for
    labels the repo obviously already has, the same way `detect_stale_vendor_copies` goes quiet on its own
-   canonical tree.
+   canonical tree. `hooks:` goes quiet too, for a different reason: this repo's own `.claude/settings.json`
+   is *required* to carry the same hooks as its own `.claude/hooks/hooks.json` (`self/checks.sh`'s
+   `do_hooks_parity` enforces that equality) — there's no separate installed plugin for `hooks.json` to be
+   served by, so settings.json's hooks are what actually fire. Flagging them "removable" here would be
+   wrong, so self-hosting skips the comparison entirely with a one-line note instead.
 
 3. **Report a diff summary.** Relay the script's per-file summary verbatim to the user (it's already in the
    created/up-to-date/restamped/conflict/kept/skipped/error vocabulary above). Call out clearly which line, if

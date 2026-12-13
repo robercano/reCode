@@ -21,12 +21,13 @@
 This repo is set up for orchestrated multi-agent development. See `docs/USAGE.md`.
 - **Agents:** `.claude/agents/` — orchestrator, implementer (worktree-isolated), reviewer, test-runner.
 - **Adapter:** `.claude/gates.json` — module map, gate commands, model routing. **This is the file to keep current.**
-- **Gates run via** `gate.sh <name>` and the hooks in `.claude/settings.json`. Keep the `orchestrator` plugin
-  **enabled** for everyday sessions — this repo does not vendor a local copy of `agents/commands/hooks/scripts/skills`
-  (issue #134), so both the generic agents and this file's hook commands resolve through
-  `${CLAUDE_PLUGIN_ROOT}`. Note the plugin's own `hooks/hooks.json` registers the same hooks as this file's
-  `hooks` block — with both active every gate (notably the `Stop` `test_affected` check) runs twice per turn;
-  drop this file's `hooks` block if you'd rather rely solely on the plugin's.
+- **Gates run via** `gate.sh <name>` and the hooks in the plugin's `hooks/hooks.json`. Keep the `orchestrator`
+  plugin **enabled** for everyday sessions — this repo does not vendor a local copy of
+  `agents/commands/hooks/scripts/skills` (issue #134), so both the generic agents and the runtime hooks resolve
+  through `${CLAUDE_PLUGIN_ROOT}`. `.claude/settings.json` deliberately carries no `hooks` block of its own
+  (issue #224) — an earlier version duplicated the same hooks there, so both fired on every turn (double gate
+  execution, including a real race between two concurrent builds). If you need a hook ONLY while the plugin is
+  disabled (the self-hosting case), add it explicitly here rather than re-duplicating the plugin's set.
 - **Workflow:** `.claude/workflows/feature-fanout.js` for deterministic fan-out.
 
 ### Module boundaries (hard rule)
